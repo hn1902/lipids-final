@@ -14,8 +14,13 @@ Running:
 """
 
 import asyncio
+import html
 import io
+import logging
 import os
+from pathlib import Path
+import re
+import time
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
@@ -27,8 +32,13 @@ import statsmodels.stats.multitest as mt
 import shinyswatch
 from dotenv import load_dotenv
 
-# Load environment variables (e.g. GROQ_API_KEY) from .env if present
-load_dotenv()
+_logger = logging.getLogger(__name__)
+
+# Load environment variables from CWD and app/.env if present (never overrides system env)
+load_dotenv(override=False)
+_APP_ENV_PATH = Path(__file__).resolve().parent / ".env"
+if _APP_ENV_PATH.is_file():
+    load_dotenv(_APP_ENV_PATH, override=False)
 
 from shiny import App, Inputs, Outputs, Session, reactive, render, ui
 
@@ -819,7 +829,8 @@ def server(input: Inputs, output: Outputs, session: Session):
         if df is None or df.empty:
             ui.notification_show(empty_msg, type="warning", duration=4)
             return f'Info\n"{empty_msg}"\n'
-        return df.to_csv(index=index)
+        safe_df = _sanitize_csv_df(df, include_index=index)
+        return safe_df.to_csv(index=index)
 
     current_enlarged_plot = reactive.value(None)
 
@@ -828,8 +839,11 @@ def server(input: Inputs, output: Outputs, session: Session):
     _missing_summary_df = reactive.value(pd.DataFrame())
     _missing_action_note = reactive.value("")
 
-    # AI Report State
+    # AI Report State + per-session rate-limit guards
     ai_report_markdown = reactive.value("Click **Generate Report** to begin.")
+    _ai_last_req_ts = reactive.value(0.0)
+    _ai_req_count = reactive.value(0)
+    _ai_running = reactive.value(False)
     
     @reactive.effect
     def _invalidate_stale_report():
@@ -840,6 +854,20 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.effect
     @reactive.event(input.btn_generate_report)
     async def generate_ai_report():
+        if _ai_running():
+            ui.notification_show("A report is already being generated. Please wait.", type="warning", duration=4)
+            return
+
+        now = time.monotonic()
+        elapsed = now - _ai_last_req_ts()
+        if _ai_last_req_ts() > 0 and elapsed < 15.0:
+            wait_s = int(15.0 - elapsed) + 1
+            ai_report_markdown.set(f"⚠️ **Please wait {wait_s}s before generating another report.**")
+            return
+        if _ai_req_count() >= 10:
+            ai_report_markdown.set("⚠️ **Session limit reached:** Maximum 10 AI reports per browser session. Refresh the page to start a new session.")
+            return
+
         if not _cohort_confirmed():
             ai_report_markdown.set("⚠️ **Error:** Cohort mapping must be confirmed before generating a report.")
             return
@@ -859,9 +887,23 @@ def server(input: Inputs, output: Outputs, session: Session):
             
         # Comparison basis (global control or None)
         comparison_basis = input.stat_ctrl() if input.stat_ctrl() else None 
-        
-        from report_context import build_llm_context
-        from llm_service import ReportGenerator
+
+        # Require an API key before doing heavy context building
+        user_key = (input.ai_api_key() or "").strip()
+        server_key = os.environ.get("OPENAI_API_KEY", "").strip() if _is_server_api_key_allowed() else ""
+        api_key = user_key or server_key
+        if not api_key:
+            ai_report_markdown.set(
+                "⚠️ **Error:** No OpenAI API Key provided. Please paste your own OpenAI key in the sidebar (or enable `ALLOW_SERVER_API_KEY=true` with `OPENAI_API_KEY` on a private local instance)."
+            )
+            return
+
+        try:
+            from app.report_context import build_llm_context
+            from app.llm_service import ReportGenerator
+        except ImportError:
+            from report_context import build_llm_context
+            from llm_service import ReportGenerator
         
         # Try to get stats if computed
         df_stats = pd.DataFrame()
@@ -896,7 +938,8 @@ def server(input: Inputs, output: Outputs, session: Session):
             if isinstance(e, (SilentException, SilentCancelOutputException)):
                 ai_report_markdown.set("⚠️ **Error:** Please visit the Chain Length, Unsaturation, Head Group, and Lipid Class tabs to initialize them before generating a report.")
                 return
-            ai_report_markdown.set(f"⚠️ **Error fetching detailed analysis:** {str(e)}")
+            _logger.warning("Detailed analysis fetch error in AI report: %s", type(e).__name__)
+            ai_report_markdown.set("⚠️ **Error:** Could not prepare detailed analyses for the AI report.")
             return
             
         with reactive.isolate():
@@ -927,32 +970,36 @@ def server(input: Inputs, output: Outputs, session: Session):
                 df_perbin_stats=df_perbin_stats,
             )
         except Exception as e:
-            ai_report_markdown.set(f"⚠️ **Error building context:** {str(e)}")
+            _logger.warning("AI context build error: %s", type(e).__name__)
+            ai_report_markdown.set("⚠️ **Error:** Unable to summarize the current dataset for the AI report.")
             return
         
         ai_report_markdown.set("⏳ **Context built. Sending to AI model...**")
         
         # Generate Report
         try:
-            import os
-            api_key = input.ai_api_key() or os.environ.get("OPENAI_API_KEY", "")
-            if not api_key:
-                ai_report_markdown.set("⚠️ **Error:** No OpenAI API Key provided. Please enter it in the sidebar or set the OPENAI_API_KEY environment variable.")
-                return
             llm = ReportGenerator(api_key=api_key)
         except Exception as e:
-            print(f"LLM init error: {e}", flush=True)
+            _logger.warning("LLM init error: %s", type(e).__name__)
             ai_report_markdown.set("⚠️ **Error initializing the AI client.** Check that your API key is valid and try again.")
             return
             
-        audience = input.ai_audience()
+        audience = _validate_choice(
+            input.ai_audience(), _ALLOWED_AI_AUDIENCES, "Researcher"
+        )
         
-        stream_chunks = []
-        async for chunk in llm.generate_report_stream(ctx, audience):
-            stream_chunks.append(chunk)
-            ai_report_markdown.set("".join(stream_chunks) + " ▌")
-            
-        ai_report_markdown.set("".join(stream_chunks))
+        _ai_running.set(True)
+        _ai_last_req_ts.set(now)
+        _ai_req_count.set(_ai_req_count() + 1)
+        try:
+            stream_chunks = []
+            async for chunk in llm.generate_report_stream(ctx, audience):
+                stream_chunks.append(chunk)
+                ai_report_markdown.set("".join(stream_chunks) + " ▌")
+                
+            ai_report_markdown.set("".join(stream_chunks))
+        finally:
+            _ai_running.set(False)
 
     @render.download(filename="lipidomics_report.md")
     def dl_report_md():
@@ -970,7 +1017,7 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.ui
     def ai_report_content():
-        return ui.markdown(ai_report_markdown())
+        return ui.markdown(_sanitize_markdown_html(ai_report_markdown()))
 
     @reactive.calc
     def raw_df():
@@ -978,9 +1025,16 @@ def server(input: Inputs, output: Outputs, session: Session):
         if files is None:
             return pd.DataFrame()
 
+        ok, err_msg = _validate_uploaded_files(files, _ALLOWED_DATA_EXTS)
+        if not ok:
+            ui.notification_show(err_msg, type="error", duration=6)
+            _preprocess_report_lines.set([f"⚠ Upload rejected: {err_msg}"])
+            _missing_summary_df.set(pd.DataFrame())
+            return pd.DataFrame()
+
         adv_idx = input.adv_idx_col()
-        num_idx = input.adv_num_idx()
-        skip    = input.adv_skip_rows()
+        num_idx = _safe_int(input.adv_num_idx(), 0, min_val=0, max_val=20)
+        skip    = _safe_int(input.adv_skip_rows(), 0, min_val=0, max_val=200)
         sheet_choice = input.adv_sheet_name()
         sheet_name = 0 if sheet_choice == "(auto — first sheet)" else sheet_choice
 
@@ -990,8 +1044,8 @@ def server(input: Inputs, output: Outputs, session: Session):
                     files,
                     sheet_name=sheet_name,
                     idx_col=adv_idx,
-                    num_idx=int(num_idx) if num_idx else 0,
-                    skip_rows=int(skip) if skip else 0,
+                    num_idx=num_idx,
+                    skip_rows=skip,
                     preserve_nan=True,
                 )
                 _preprocess_report_lines.set(report.summary_lines())
@@ -1011,8 +1065,8 @@ def server(input: Inputs, output: Outputs, session: Session):
                     df_fb = load_and_deduplicate_data_v2(
                         files,
                         idx_col=adv_idx,
-                        num_idx=int(num_idx) if num_idx else 0,
-                        skip_rows=int(skip) if skip else 0,
+                        num_idx=num_idx,
+                        skip_rows=skip,
                         sheet_name=sheet_name,
                         preserve_nan=True,
                     )
@@ -1020,20 +1074,20 @@ def server(input: Inputs, output: Outputs, session: Session):
                     return df_fb
                 return df
             except Exception as e:
+                _logger.warning("Robust preprocessing failed: %s", type(e).__name__)
                 ui.notification_show(
-                    f"Robust preprocessing failed: {e}. "
-                    f"Falling back to legacy loader.",
+                    "Robust preprocessing failed; falling back to legacy loader.",
                     type="warning", duration=8,
                 )
                 _preprocess_report_lines.set(
-                    [f"⚠ Preprocessing error: {e}",
+                    [f"⚠ Preprocessing error ({type(e).__name__}).",
                      "Fell back to legacy pipeline."]
                 )
                 df_fb = load_and_deduplicate_data_v2(
                     files,
                     idx_col=adv_idx,
-                    num_idx=int(num_idx) if num_idx else 0,
-                    skip_rows=int(skip) if skip else 0,
+                    num_idx=num_idx,
+                    skip_rows=skip,
                     sheet_name=sheet_name,
                     preserve_nan=True,
                 )
@@ -1046,8 +1100,8 @@ def server(input: Inputs, output: Outputs, session: Session):
             df_leg = load_and_deduplicate_data_v2(
                 files,
                 idx_col=adv_idx,
-                num_idx=int(num_idx) if num_idx else 0,
-                skip_rows=int(skip) if skip else 0,
+                num_idx=num_idx,
+                skip_rows=skip,
                 sheet_name=sheet_name,
                 preserve_nan=True,
             )
@@ -1063,6 +1117,9 @@ def server(input: Inputs, output: Outputs, session: Session):
                              choices=["(auto — first sheet)"],
                              selected="(auto — first sheet)",
                              session=session)
+            return
+        ok, _ = _validate_uploaded_files(files, _ALLOWED_DATA_EXTS)
+        if not ok:
             return
         # Use the first uploaded file to read sheet names
         path = files[0]["datapath"]
@@ -1085,6 +1142,10 @@ def server(input: Inputs, output: Outputs, session: Session):
     def header_df():
         hf = input.header_file()
         if not hf:
+            return None
+        ok, err_msg = _validate_uploaded_files(hf, _ALLOWED_HEADER_EXTS, max_files=1)
+        if not ok:
+            ui.notification_show(err_msg, type="error", duration=6)
             return None
         try:
             return pd.read_csv(hf[0]["datapath"], header=None)
@@ -1122,7 +1183,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     def _auto_suggest_cohorts():
         df = raw_df()
         hdr = header_df()
-        crow = max(0, int(input.cohort_row()) - 1) if input.cohort_row() else 1
+        crow = _safe_int(input.cohort_row(), 2, min_val=1, max_val=50) - 1
         mapping, conf = _compute_initial_mapping(df, hdr, crow)
         
         _cohort_mapping_df.set(mapping)
@@ -1146,7 +1207,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     def _reset_cohorts():
         df = raw_df()
         hdr = header_df()
-        crow = max(0, int(input.cohort_row()) - 1) if input.cohort_row() else 1
+        crow = _safe_int(input.cohort_row(), 2, min_val=1, max_val=50) - 1
         mapping, conf = _compute_initial_mapping(df, hdr, crow)
         
         _cohort_mapping_df.set(mapping)
@@ -1241,10 +1302,10 @@ def server(input: Inputs, output: Outputs, session: Session):
             _others_df.set(pd.DataFrame())
 
         fhg = list(input.filter_hg()) if input.filter_hg() else None
-        mc  = int(input.min_chain())
-        mu  = int(input.max_unsat())
+        mc  = _safe_int(input.min_chain(), 0, min_val=0, max_val=200)
+        mu  = _safe_int(input.max_unsat(), 20, min_val=0, max_val=50)
         rb  = bool(input.remove_blank())
-        bth = float(input.blank_threshold())
+        bth = _safe_float(input.blank_threshold(), 0.0, min_val=0.0, max_val=1e9)
         kw_raw = input.blank_keywords()
         bkw = [k.strip() for k in kw_raw.split(",") if k.strip()] if kw_raw else None
 
@@ -1254,7 +1315,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         )
 
         # --- Missing value handling ---
-        m_mode = input.missing_mode()
+        m_mode = _validate_choice(input.missing_mode(), _ALLOWED_MISSING_MODES, "smart_b")
         treat_zero = bool(input.treat_zero_as_missing())
         exps = df_exps() if m_mode == "smart_b" else None
         dr_filt, m_info = handle_missing_values(
@@ -1308,7 +1369,8 @@ def server(input: Inputs, output: Outputs, session: Session):
         exps = df_exps()
         if dp.empty or exps.empty:
             return pd.DataFrame()
-        dc = aggregate_by_cohort(dp, exps, method=input.agg_method())
+        agg_m = _validate_choice(input.agg_method(), _ALLOWED_AGG_METHODS, "mean")
+        dc = aggregate_by_cohort(dp, exps, method=agg_m)
         # WT/CAS9 locked mode: restrict to only WT and CAS9 cohorts
         if input.wt_cas9_mode() and not dc.empty:
             wt_cas9_cols = [c for c in dc.columns
@@ -1381,8 +1443,8 @@ def server(input: Inputs, output: Outputs, session: Session):
                    "Acyl Chain Length": "Acyl Chain Length",
                    "Unsaturation": "Unsaturation"}
         var        = var_map.get(input.stat_var(), "Head Group 2")
-        alpha      = float(input.stat_alpha() or 0.05)
-        correction = input.stat_correction()
+        alpha      = _safe_float(input.stat_alpha(), 0.05, min_val=1e-6, max_val=1.0)
+        correction = _validate_choice(input.stat_correction(), _ALLOWED_STAT_CORRECTIONS, "holm_sidak")
         return statistical_analysis_v2(dm, dp, dc, var, alpha, correction)
 
     @reactive.calc
@@ -1398,8 +1460,8 @@ def server(input: Inputs, output: Outputs, session: Session):
                    "Unsaturation": "Unsaturation"}
         var    = var_map.get(input.stat_var(), "Head Group 2")
         ctrl   = input.stat_ctrl()
-        alpha  = float(input.stat_alpha() or 0.05)
-        corr   = input.stat_correction()
+        alpha  = _safe_float(input.stat_alpha(), 0.05, min_val=1e-6, max_val=1.0)
+        corr   = _validate_choice(input.stat_correction(), _ALLOWED_STAT_CORRECTIONS, "holm_sidak")
         return pointwise_stat_test(dm, dp, var, ctrl, alpha, corr)
 
     @reactive.calc
@@ -1437,7 +1499,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         if not _cohort_confirmed(): return pd.DataFrame(), pd.DataFrame()
         input.btn_run_insights()
         ctrl  = input.ins_ctrl()
-        top_n = int(input.ins_top_n() or 20)
+        top_n = _safe_int(input.ins_top_n(), 20, min_val=1, max_val=500)
         return summarise_top_changes(df_meta(), df_p(), df_cohort(), ctrl, top_n)
 
     # ------------------------------------------------------------------ #
@@ -1608,7 +1670,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         dv = pd.DataFrame({"PC": [f"PC{i+1}" for i in range(len(var))],
                            "Variance": var,
                            "Cumulative": np.cumsum(var)})
-        yield dv.to_csv(index=False)
+        yield _csv_or_notice(dv, "Upload data first to generate PCA variance.")
 
     # ------------------------------------------------------------------ #
     #  TAB 3 — CHAIN LENGTH                                                #
@@ -1970,7 +2032,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.event(input.enlarge_plot_id)
     def _show_enlargement_modal():
         pid = input.enlarge_plot_id()
-        if not pid:
+        if not pid or pid not in plot_metadata or pid not in plot_registry:
             return
         current_enlarged_plot.set(pid)
         ui.modal_show(
@@ -2000,7 +2062,7 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.ui
     def scale_style():
-        scale = input.enlarge_scale() or 100
+        scale = _safe_float(input.enlarge_scale(), 100.0, min_val=50.0, max_val=800.0)
         width_px = int(600 * (scale / 100.0))
         return ui.tags.style(f"""
             #enlarged_plot_inner {{
@@ -2012,7 +2074,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     def enlarged_plot_content():
         import base64
         pid = current_enlarged_plot()
-        if not pid:
+        if not pid or pid not in plot_registry or pid not in plot_metadata:
             return ui.p("No plot selected")
         
         fig = None
@@ -2035,7 +2097,8 @@ def server(input: Inputs, output: Outputs, session: Session):
                 svg_data = svg_data.replace('<svg ', '<svg style="width: 100%; height: auto;" ', 1)
                 return ui.HTML(svg_data)
         except Exception as e:
-            return ui.p(f"Unable to render plot: {e}", class_="text-danger")
+            _logger.warning("Enlarged plot error (%s): %s", pid, type(e).__name__)
+            return ui.p("Unable to render plot for the current selection.", class_="text-danger")
         finally:
             if fig is not None:
                 plt.close(fig)
@@ -2138,7 +2201,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_pca_var: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_pca_2d():
@@ -2150,7 +2213,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_pca_2d: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_pca_3d():
@@ -2162,7 +2225,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_pca_3d: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_pca_ellipse():
@@ -2174,7 +2237,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_pca_ellipse: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_kde():
@@ -2186,7 +2249,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_kde: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_zscore():
@@ -2198,7 +2261,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_zscore: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_corr():
@@ -2210,7 +2273,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_corr: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_prop():
@@ -2222,7 +2285,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_prop: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_fc():
@@ -2234,7 +2297,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_fc: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_gauss():
@@ -2246,7 +2309,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_gauss: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_odd_chain():
@@ -2258,7 +2321,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_odd_chain: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_odd_cl_kde():
@@ -2270,7 +2333,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_odd_cl_kde: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_ge50():
@@ -2282,7 +2345,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_ge50: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_le30():
@@ -2294,7 +2357,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_le30: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_cl_le20():
@@ -2306,7 +2369,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_cl_le20: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_kde():
@@ -2318,7 +2381,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_kde: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_zscore():
@@ -2330,7 +2393,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_zscore: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_corr():
@@ -2342,7 +2405,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_corr: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_prop():
@@ -2354,7 +2417,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_prop: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_fc():
@@ -2366,7 +2429,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_fc: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_sat():
@@ -2378,7 +2441,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_sat: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_mono():
@@ -2390,7 +2453,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_mono: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_us_poly():
@@ -2402,7 +2465,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_us_poly: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_hg_donut():
@@ -2414,7 +2477,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_hg_donut: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_hg_zscore():
@@ -2426,7 +2489,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_hg_zscore: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_hg_corr():
@@ -2438,7 +2501,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_hg_corr: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_hg_fc():
@@ -2450,7 +2513,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_hg_fc: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_hg_prop():
@@ -2462,7 +2525,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_hg_prop: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_hg_bar():
@@ -2474,7 +2537,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_hg_bar: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_lc_pie():
@@ -2486,7 +2549,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_lc_pie: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_lc_zscore():
@@ -2498,7 +2561,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_lc_zscore: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_lc_prop():
@@ -2510,7 +2573,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_lc_prop: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_lc_fc():
@@ -2522,7 +2585,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_lc_fc: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_sg_madag_prop():
@@ -2534,7 +2597,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_sg_madag_prop: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_sg_madag_fc():
@@ -2546,7 +2609,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_sg_madag_fc: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_sg_madag_z():
@@ -2558,7 +2621,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_sg_madag_z: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_sg_sph_prop():
@@ -2570,7 +2633,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_sg_sph_prop: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_sg_sph_fc():
@@ -2582,7 +2645,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_sg_sph_fc: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_sg_sph_z():
@@ -2594,7 +2657,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_sg_sph_z: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_pca_scree():
@@ -2607,7 +2670,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_pca_scree: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_pca_loadings():
@@ -2620,7 +2683,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_pca_loadings: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_pca_dendro():
@@ -2633,7 +2696,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_pca_dendro: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_volcano():
@@ -2648,7 +2711,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_volcano: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_lipid_box():
@@ -2661,7 +2724,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_lipid_box: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.plot
     def plt_rep_corr():
@@ -2676,7 +2739,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             print(f"CRASH IN PLOT plt_rep_corr: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return _empty_plot(f"Error rendering: {e}")
+            return _empty_plot("Unable to render this chart for the current selection.")
 
     @render.ui
     def lipid_select_ui():
@@ -2748,7 +2811,11 @@ def server(input: Inputs, output: Outputs, session: Session):
             import sys, traceback
             try:
                 with reactive.isolate():
-                    fmt = _safe_input(f"bulk_fmt_{tab_name}", "eps") or "eps"
+                    fmt = _validate_choice(
+                        _safe_input(f"bulk_fmt_{tab_name}", "eps") or "eps",
+                        _ALLOWED_EXPORT_FORMATS,
+                        "eps",
+                    )
                     confirmed = _cohort_confirmed()
                     qc_ready = _qc_run()
                 ext = "eps" if fmt == "eps" else ("svg" if fmt == "svg" else ("pdf" if fmt == "pdf" else "png"))
@@ -2795,7 +2862,8 @@ def server(input: Inputs, output: Outputs, session: Session):
                                 zip_file.writestr(f"{meta['filename']}.{ext}", img_bytes)
                                 written_count += 1
                             except Exception as e:
-                                error_msg = f"Error generating {pid}: {str(e)}\n\n{traceback.format_exc()}"
+                                _logger.warning("ZIP export plot error (%s): %s", pid, type(e).__name__)
+                                error_msg = f"Unable to generate {meta['filename']} ({type(e).__name__})."
                                 zip_file.writestr(f"ERROR_{pid}.txt", error_msg)
                             finally:
                                 if fig is not None:
@@ -2834,9 +2902,209 @@ def server(input: Inputs, output: Outputs, session: Session):
 
 
 # ---------------------------------------------------------------------------
+# Security helpers (XSS, CSV injection, input/upload validation, headers)
+# ---------------------------------------------------------------------------
+
+_ALLOWED_DATA_EXTS = {".csv", ".tsv", ".txt", ".xlsx", ".xls"}
+_ALLOWED_HEADER_EXTS = {".csv", ".tsv", ".txt"}
+_MAX_UPLOAD_FILES = 10
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB per uploaded file
+
+_ALLOWED_AGG_METHODS = {"mean", "median", "sum"}
+_ALLOWED_MISSING_MODES = {"option_a", "smart_b", "legacy_zero"}
+_ALLOWED_STAT_CORRECTIONS = {"holm_sidak", "bonferroni", "bh"}
+_ALLOWED_AI_AUDIENCES = {"Layperson", "Clinician", "Researcher"}
+_ALLOWED_EXPORT_FORMATS = {"eps", "png300", "png600", "svg", "pdf"}
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_DANGEROUS_MD_URI_RE = re.compile(
+    r"\]\(\s*(?:javascript|vbscript|data)\s*:", re.IGNORECASE
+)
+_BLOCKQUOTE_LINE_RE = re.compile(r"^([ ]{0,3})>(.*)$")
+
+
+def _sanitize_markdown_html(md_text: str) -> str:
+    """Escape raw HTML and dangerous link schemes while preserving Markdown."""
+    if not md_text:
+        return ""
+    sanitized_lines = []
+    for line in str(md_text).splitlines():
+        m = _BLOCKQUOTE_LINE_RE.match(line)
+        if m:
+            indent, rest = m.group(1), m.group(2)
+            escaped_rest = html.escape(rest, quote=False)
+            sanitized_lines.append(f"{indent}>{escaped_rest}")
+        else:
+            sanitized_lines.append(html.escape(line, quote=False))
+    cleaned = "\n".join(sanitized_lines)
+    return _DANGEROUS_MD_URI_RE.sub("](#blocked:", cleaned)
+
+
+def _sanitize_cell_for_csv(val):
+    """Neutralize spreadsheet formula payloads (CWE-1236) in string cells."""
+    if not isinstance(val, str):
+        return val
+    stripped = val.lstrip(" ")
+    if val.startswith(_FORMULA_PREFIXES) or stripped.startswith(_FORMULA_PREFIXES):
+        try:
+            float(val)
+            return val
+        except ValueError:
+            return "'" + val
+    return val
+
+
+def _sanitize_csv_df(df: pd.DataFrame, include_index: bool = False) -> pd.DataFrame:
+    """Return a copy of df with string cells and headers safe against CSV injection."""
+    out = df.copy()
+    for col in out.select_dtypes(include=["object", "string"]).columns:
+        out[col] = out[col].map(_sanitize_cell_for_csv)
+    out.columns = [_sanitize_cell_for_csv(c) if isinstance(c, str) else c for c in out.columns]
+    if include_index and isinstance(out.index, pd.MultiIndex):
+        out.index = pd.MultiIndex.from_tuples(
+            [tuple(_sanitize_cell_for_csv(x) for x in tup) for tup in out.index],
+            names=[_sanitize_cell_for_csv(n) if isinstance(n, str) else n for n in out.index.names],
+        )
+    elif include_index:
+        out.index = [_sanitize_cell_for_csv(x) for x in out.index]
+    return out
+
+
+def _safe_int(val, default: int, min_val: int = None, max_val: int = None) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        parsed = int(float(val))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if min_val is not None and parsed < min_val:
+        parsed = min_val
+    if max_val is not None and parsed > max_val:
+        parsed = max_val
+    return parsed
+
+
+def _safe_float(val, default: float, min_val: float = None, max_val: float = None) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        parsed = float(val)
+        if not np.isfinite(parsed):
+            return default
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if min_val is not None and parsed < min_val:
+        parsed = min_val
+    if max_val is not None and parsed > max_val:
+        parsed = max_val
+    return parsed
+
+
+def _validate_choice(val, allowed, default):
+    return val if val in allowed else default
+
+
+def _is_server_api_key_allowed() -> bool:
+    return os.environ.get("ALLOW_SERVER_API_KEY", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
+def _validate_uploaded_files(
+    file_infos,
+    allowed_exts,
+    max_files: int = _MAX_UPLOAD_FILES,
+    max_file_bytes: int = _MAX_UPLOAD_BYTES,
+):
+    """Validate uploaded Shiny FileInfo entries; return (ok, error_message)."""
+    if not file_infos or not isinstance(file_infos, list):
+        return False, "No uploaded files received."
+    if len(file_infos) > max_files:
+        return False, f"Too many files uploaded (maximum {max_files} files allowed)."
+    for fi in file_infos:
+        if not isinstance(fi, dict):
+            return False, "Invalid upload metadata."
+        path = fi.get("datapath", "")
+        orig_name = fi.get("name") or os.path.basename(str(path))
+        ext = os.path.splitext(str(orig_name))[1].lower()
+        if ext not in allowed_exts:
+            exts_str = ", ".join(sorted(allowed_exts))
+            return False, f"Unsupported file type '{ext or '(none)'}'. Allowed: {exts_str}."
+        if not path or not os.path.isfile(path):
+            return False, "Uploaded file could not be located on server."
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False, "Unable to inspect uploaded file size."
+        if size <= 0:
+            return False, f"Uploaded file '{os.path.basename(str(orig_name))}' is empty."
+        if size > max_file_bytes:
+            mb = max_file_bytes // (1024 * 1024)
+            return False, f"Uploaded file '{os.path.basename(str(orig_name))}' exceeds {mb} MB limit."
+    return True, ""
+
+
+class SecurityHeadersMiddleware:
+    """ASGI middleware injecting defensive HTTP security headers on HTTP responses."""
+
+    _BASE_HEADERS = [
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+        (b"cross-origin-opener-policy", b"same-origin"),
+        (
+            b"content-security-policy",
+            b"default-src 'self'; "
+            b"script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+            b"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
+            b"font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; "
+            b"img-src 'self' data: blob:; "
+            b"connect-src 'self' ws: wss:; "
+            b"object-src 'none'; "
+            b"frame-ancestors 'none'; "
+            b"base-uri 'self'; "
+            b"form-action 'self'",
+        ),
+    ]
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        is_https = scope.get("scheme") == "https"
+        if not is_https:
+            for k, v in scope.get("headers", ()):
+                if k == b"x-forwarded-proto" and v.lower().startswith(b"https"):
+                    is_https = True
+                    break
+
+        async def send_with_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in headers}
+                for k, v in self._BASE_HEADERS:
+                    if k not in existing:
+                        headers.append((k, v))
+                if is_https and b"strict-transport-security" not in existing:
+                    headers.append(
+                        (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
+                    )
+                message["headers"] = headers
+            await send(message)
+
+        await self.asgi_app(scope, receive, send_with_headers)
+
+
+# ---------------------------------------------------------------------------
 # App object
 # ---------------------------------------------------------------------------
 
 app = App(app_ui, server)
 app.sanitize_errors = True
+app.starlette_app = SecurityHeadersMiddleware(app.starlette_app)
 

@@ -913,17 +913,23 @@ def preprocess_raw_metabolomics_export(
     report = PreprocessReport()
 
     dfs = []
+    import os
     for fi in file_infos:
         path = fi["datapath"] if isinstance(fi, dict) else fi
+        fname = (
+            os.path.basename(str(fi.get("name") or path))
+            if isinstance(fi, dict)
+            else os.path.basename(str(path))
+        )
         try:
             df = load_file_any_format(path, skip_rows=skip_rows,
                                        sheet_name=sheet_name)
         except Exception as e:
-            report.add_warning(f"Failed to read file {path}: {e}")
+            report.add_warning(f"Failed to read file {fname}: {type(e).__name__}")
             continue
 
         if df.empty:
-            report.add_warning(f"File {path} produced an empty DataFrame")
+            report.add_warning(f"File {fname} produced an empty DataFrame")
             continue
 
         # --- Detect lipid ID column ---

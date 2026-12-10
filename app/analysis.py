@@ -1693,7 +1693,9 @@ def plot_pca_2d_replicates(df_p, df_exps):
         pca = PCA(n_components=n_components)
         scores = pca.fit_transform(X_scaled)
     except Exception as e:
-        ax.text(0.5, 0.5, f"PCA error: {e}", ha="center", va="center", fontsize=8)
+        import logging
+        logging.getLogger(__name__).warning("Replicate PCA computation failed: %s", type(e).__name__)
+        ax.text(0.5, 0.5, "Unable to compute PCA for the current selection.", ha="center", va="center", fontsize=8)
         return fig
 
     unique_muts = list(dict.fromkeys(mutations_per_exp))
