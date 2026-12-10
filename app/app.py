@@ -84,6 +84,7 @@ try:
         plot_lipid_boxplot,
         SUBGROUP_MADAG,
         SUBGROUP_SPHINGOLIPIDS,
+        COHORT_COLORS,
     )
 except ImportError:
     from analysis import (
@@ -137,6 +138,7 @@ except ImportError:
         plot_lipid_boxplot,
         SUBGROUP_MADAG,
         SUBGROUP_SPHINGOLIPIDS,
+        COHORT_COLORS,
     )
 
 try:
@@ -774,8 +776,7 @@ def plot_hg_abundance_bar(d, grp):
         fig, ax = plt.subplots(); ax.text(0.5, 0.5, f"'{grp}' not found", ha="center", va="center")
         return fig
     row    = raw.loc[grp]
-    colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-              "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"]
+    colors = COHORT_COLORS
     fig, ax = plt.subplots(figsize=(8, 4))
     for i, (coh, val) in enumerate(row.items()):
         ax.bar(coh, val, color=colors[i % len(colors)], edgecolor="white")
@@ -1723,7 +1724,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         d = result()
         df = d.get(key) if d else None
         if key == "prop":
-            return plot_heatmap_general(df, title, cmap="YlOrRd")
+            return plot_heatmap_general(df, title, cmap="PuBu")
         if key == "logfc":
             return plot_fold_change_heatmap(df, title)
         return plot_zscore_heatmap(df, title)
@@ -1786,15 +1787,15 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     def _cl_ge50():
         hg = subset_headgroup_by_chain(df_meta(), df_cohort(), lambda x: x >= 50)
-        return plot_heatmap_general(hg, 'Head Groups — Chain Length ≥ 50', cmap='YlOrRd')
+        return plot_heatmap_general(hg, 'Head Groups — Chain Length ≥ 50', cmap='PuBu')
 
     def _cl_le30():
         hg = subset_headgroup_by_chain(df_meta(), df_cohort(), lambda x: x <= 30)
-        return plot_heatmap_general(hg, 'Head Groups — Chain Length ≤ 30', cmap='YlOrRd')
+        return plot_heatmap_general(hg, 'Head Groups — Chain Length ≤ 30', cmap='PuBu')
 
     def _cl_le20():
         hg = subset_headgroup_by_chain(df_meta(), df_cohort(), lambda x: x <= 20)
-        return plot_heatmap_general(hg, 'Head Groups — Chain Length ≤ 20', cmap='YlOrRd')
+        return plot_heatmap_general(hg, 'Head Groups — Chain Length ≤ 20', cmap='PuBu')
 
     def _us_fc():
         ctrl = _safe_input("us_ctrl")
@@ -1804,15 +1805,15 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     def _us_sat():
         hg = subset_headgroup_by_unsat(df_meta(), df_cohort(), lambda x: x == 0)
-        return plot_heatmap_general(hg, 'Head Groups — Saturated (0 db)', cmap='YlOrRd')
+        return plot_heatmap_general(hg, 'Head Groups — Saturated (0 db)', cmap='PuBu')
 
     def _us_mono():
         hg = subset_headgroup_by_unsat(df_meta(), df_cohort(), lambda x: x.isin([1, 2]))
-        return plot_heatmap_general(hg, 'Head Groups — Monounsaturated (1–2 db)', cmap='YlOrRd')
+        return plot_heatmap_general(hg, 'Head Groups — Monounsaturated (1–2 db)', cmap='PuBu')
 
     def _us_poly():
         hg = subset_headgroup_by_unsat(df_meta(), df_cohort(), lambda x: x >= 3)
-        return plot_heatmap_general(hg, 'Head Groups — Polyunsaturated (≥3 db)', cmap='YlOrRd')
+        return plot_heatmap_general(hg, 'Head Groups — Polyunsaturated (≥3 db)', cmap='PuBu')
 
     def _hg_donut():
         d = hg_data()
@@ -1857,7 +1858,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         "plt_cl_kde": lambda: plot_kde_histogram(cl_data()['long'], 'Acyl Chain Length', 'Mutation', 'Chain Length Distribution', 'Acyl Chain Length') if cl_data() else _empty_plot(),
         "plt_cl_zscore": lambda: plot_zscore_heatmap(cl_data().get('cohort_z'), 'Chain Length Z-scores') if cl_data() else _empty_plot(),
         "plt_cl_corr": lambda: plot_correlation_heatmap(cl_data().get('cohort_raw'), 'Correlation — Chain Lengths') if cl_data() else _empty_plot(),
-        "plt_cl_prop": lambda: plot_heatmap_general(cl_data().get('cohort_prop'), 'Chain Length Proportions', cmap='YlOrRd') if cl_data() else _empty_plot(),
+        "plt_cl_prop": lambda: plot_heatmap_general(cl_data().get('cohort_prop'), 'Chain Length Proportions', cmap='PuBu') if cl_data() else _empty_plot(),
         "plt_cl_fc": _cl_fc,
         "plt_cl_gauss": lambda: plot_cl_gaussian_fit(cl_data().get('long')) if cl_data() else _empty_plot(),
         "plt_odd_chain": lambda: plot_odd_chain_bar(odd_chain_fraction(df_meta(), df_cohort())) if not df_cohort().empty else _empty_plot(),
@@ -1870,7 +1871,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         "plt_us_kde": lambda: plot_kde_histogram(us_data()['long'], 'Unsaturation', 'Mutation', 'Unsaturation Distribution', 'Unsaturation (# db)') if us_data() else _empty_plot(),
         "plt_us_zscore": lambda: plot_zscore_heatmap(us_data().get('cohort_z'), 'Unsaturation Z-scores') if us_data() else _empty_plot(),
         "plt_us_corr": lambda: plot_correlation_heatmap(us_data().get('cohort_raw'), 'Correlation — Unsaturation Levels') if us_data() else _empty_plot(),
-        "plt_us_prop": lambda: plot_heatmap_general(us_data().get('cohort_prop'), 'Unsaturation Proportions', cmap='YlOrRd') if us_data() else _empty_plot(),
+        "plt_us_prop": lambda: plot_heatmap_general(us_data().get('cohort_prop'), 'Unsaturation Proportions', cmap='PuBu') if us_data() else _empty_plot(),
         "plt_us_fc": _us_fc,
         "plt_us_sat": _us_sat,
         "plt_us_mono": _us_mono,
@@ -1881,20 +1882,20 @@ def server(input: Inputs, output: Outputs, session: Session):
         "plt_hg_zscore": lambda: plot_zscore_heatmap(hg_data().get('cohort_z'), 'Head Group Z-scores') if hg_data() else _empty_plot(),
         "plt_hg_corr": lambda: plot_correlation_heatmap(hg_data().get('cohort_raw'), 'Correlation — Head Groups') if hg_data() else _empty_plot(),
         "plt_hg_fc": _hg_fc,
-        "plt_hg_prop": lambda: plot_heatmap_general(hg_data().get('cohort_prop'), 'Head Group Proportions', cmap='YlOrRd') if hg_data() else _empty_plot(),
+        "plt_hg_prop": lambda: plot_heatmap_general(hg_data().get('cohort_prop'), 'Head Group Proportions', cmap='PuBu') if hg_data() else _empty_plot(),
         "plt_hg_bar": lambda: plot_hg_abundance_bar(hg_data(), _safe_input("hg_bar_group")),
 
         # Lipid Class Tab
         "plt_lc_pie": _lc_pie,
         "plt_lc_zscore": lambda: plot_zscore_heatmap(lc_data().get('zscore'), 'Lipid Class Z-scores') if lc_data() else _empty_plot(),
-        "plt_lc_prop": lambda: plot_heatmap_general(lc_data().get('prop'), 'Lipid Class Normalised Proportions', cmap='YlOrRd') if lc_data() else _empty_plot(),
+        "plt_lc_prop": lambda: plot_heatmap_general(lc_data().get('prop'), 'Lipid Class Normalised Proportions', cmap='PuBu') if lc_data() else _empty_plot(),
         "plt_lc_fc": _lc_fc,
 
         # Sub-groups Tab
-        "plt_sg_madag_prop": lambda: plot_heatmap_general(sg_madag_result().get('prop'), 'Storage Lipids — Proportions', cmap='YlOrRd') if sg_madag_result() else _empty_plot(),
+        "plt_sg_madag_prop": lambda: plot_heatmap_general(sg_madag_result().get('prop'), 'Storage Lipids — Proportions', cmap='PuBu') if sg_madag_result() else _empty_plot(),
         "plt_sg_madag_fc": lambda: plot_fold_change_heatmap(sg_madag_result().get('logfc'), 'Storage Lipids — Log Fold Change') if sg_madag_result() else _empty_plot(),
         "plt_sg_madag_z": lambda: plot_zscore_heatmap(sg_madag_result().get('zscore'), 'Storage Lipids — Z-score') if sg_madag_result() else _empty_plot(),
-        "plt_sg_sph_prop": lambda: plot_heatmap_general(sg_sph_result().get('prop'), 'Sphingolipids — Proportions', cmap='YlOrRd') if sg_sph_result() else _empty_plot(),
+        "plt_sg_sph_prop": lambda: plot_heatmap_general(sg_sph_result().get('prop'), 'Sphingolipids — Proportions', cmap='PuBu') if sg_sph_result() else _empty_plot(),
         "plt_sg_sph_fc": lambda: plot_fold_change_heatmap(sg_sph_result().get('logfc'), 'Sphingolipids — Log Fold Change') if sg_sph_result() else _empty_plot(),
         "plt_sg_sph_z": lambda: plot_zscore_heatmap(sg_sph_result().get('zscore'), 'Sphingolipids — Z-score') if sg_sph_result() else _empty_plot(),
         # New features

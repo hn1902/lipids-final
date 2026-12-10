@@ -63,12 +63,17 @@ def _close_all_figures():
     plt.close("all")
 
 # ---------------------------------------------------------------------------
-# Colour palette (up to 10 cohorts)
+# Colorblind-safe palette (up to 10 cohorts — zero red, zero green)
 # ---------------------------------------------------------------------------
 COHORT_COLORS = [
-    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+    "#0072B2", "#E69F00", "#56B4E9", "#6A3D9A", "#CC79A7",
+    "#1B365D", "#8C564B", "#F0C808", "#4D4D4D", "#9E9AC8",
 ]
+
+# Diverging colormap: Deep Blue (negative) -> Light Neutral (0) -> Warm Orange (positive)
+CMAP_DIVERGING = mcolors.LinearSegmentedColormap.from_list(
+    "cb_div_blue_orange", ["#0072B2", "#f7f7f7", "#E69F00"]
+)
 
 # ---------------------------------------------------------------------------
 # Column deduplication (identical to reference functions.py)
@@ -1096,7 +1101,7 @@ def plot_pca_loadings(loadings, variance, top_n=15):
         col = loadings[pc].dropna()
         top = col.abs().nlargest(top_n).index
         vals = col.loc[top].sort_values()
-        colors = [COHORT_COLORS[0] if v >= 0 else COHORT_COLORS[3] for v in vals]
+        colors = [COHORT_COLORS[0] if v >= 0 else COHORT_COLORS[1] for v in vals]
         ax.barh(range(len(vals)), vals.values, color=colors, edgecolor="white")
         ax.set_yticks(range(len(vals)))
         ax.set_yticklabels(vals.index.tolist(), fontsize=7)
@@ -1205,7 +1210,7 @@ def plot_kde_histogram(long_df, x_col, cohort_col, title, xlabel):
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
 
     cohorts = long_df[cohort_col].unique()
-    pal = sns.color_palette("tab10", n_colors=len(cohorts))
+    pal = [COHORT_COLORS[i % len(COHORT_COLORS)] for i in range(len(cohorts))]
 
     for i, cohort in enumerate(cohorts):
         sub = long_df[long_df[cohort_col] == cohort].dropna(subset=["Abundance"])
@@ -1227,7 +1232,7 @@ def plot_kde_histogram(long_df, x_col, cohort_col, title, xlabel):
     fig.tight_layout(); return fig
 
 
-def plot_zscore_heatmap(df, title, cmap="coolwarm"):
+def plot_zscore_heatmap(df, title, cmap=CMAP_DIVERGING):
     if df is None or df.empty:
         fig, ax = plt.subplots(figsize=(6, 4))
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
@@ -1252,7 +1257,7 @@ def plot_correlation_heatmap(df, title):
     corr = df.T.corr()
     fig, ax = plt.subplots(figsize=(max(5, len(corr) * 0.5 + 2),
                                    max(4, len(corr) * 0.5 + 1.5)))
-    sns.heatmap(corr, ax=ax, cmap="coolwarm", vmin=-1, vmax=1,
+    sns.heatmap(corr, ax=ax, cmap=CMAP_DIVERGING, vmin=-1, vmax=1,
                 annot=len(corr) <= 15, fmt=".2f", linewidths=0.3, square=True,
                 yticklabels=True, xticklabels=True,
                 cbar_kws={"shrink": 0.8})
@@ -1294,7 +1299,7 @@ def plot_replicate_correlation(df_p, df_exps):
     sns.heatmap(
         corr_df,
         ax=ax,
-        cmap="RdYlGn",
+        cmap="cividis",
         vmin=-1, vmax=1,
         annot=True, fmt=".2f", annot_kws={"size": max(5, 9 - n // 4)},
         linewidths=0.3,
@@ -1327,7 +1332,7 @@ def plot_replicate_correlation(df_p, df_exps):
     return fig
 
 
-def plot_fold_change_heatmap(df_log, title, cmap="RdBu_r"):
+def plot_fold_change_heatmap(df_log, title, cmap=CMAP_DIVERGING):
     if df_log is None or df_log.empty:
         fig, ax = plt.subplots(figsize=(6, 4))
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
@@ -1342,7 +1347,7 @@ def plot_fold_change_heatmap(df_log, title, cmap="RdBu_r"):
     ax.set_title(title); fig.tight_layout(); return fig
 
 
-def plot_heatmap_general(df, title, cmap="YlOrRd", vmin=None, vmax=None):
+def plot_heatmap_general(df, title, cmap="PuBu", vmin=None, vmax=None):
     if df is None or df.empty:
         fig, ax = plt.subplots(figsize=(6, 4))
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
@@ -1771,7 +1776,7 @@ def plot_volcano(df_pw_stat, df_logfc, var_col, alpha=0.05, fc_thresh=1.0):
                             fontsize=6, ha="left", xytext=(3, 2),
                             textcoords="offset points")
 
-        ax.axhline(-np.log10(alpha), color="red", lw=0.8, ls="--", label=f"p={alpha}")
+        ax.axhline(-np.log10(alpha), color="#6A3D9A", lw=0.8, ls="--", label=f"p={alpha}")
         ax.axvline( fc_thresh, color="grey", lw=0.8, ls="--")
         ax.axvline(-fc_thresh, color="grey", lw=0.8, ls="--")
         ax.set_xlabel("log\u2082 Fold Change")
@@ -1872,7 +1877,7 @@ def plot_cl_gaussian_fit(long_df):
         return fig
 
     cohorts = long_df["Mutation"].unique()
-    pal = sns.color_palette("tab10", n_colors=len(cohorts))
+    pal = [COHORT_COLORS[i % len(COHORT_COLORS)] for i in range(len(cohorts))]
     all_cl = long_df["Acyl Chain Length"].dropna().astype(int)
     if all_cl.empty:
         ax.text(0.5, 0.5, "No chain length data", ha="center", va="center")
