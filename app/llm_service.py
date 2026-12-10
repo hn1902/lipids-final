@@ -31,13 +31,12 @@ CRITICAL RULES:
         "Researcher": "Write a formal results section suitable for a peer-reviewed scientific journal. Use precise lipid nomenclature. Report exact log2 fold changes, PCA variance, and FDR-corrected p-values. Be terse and statistically rigorous."
     }
 
-    def __init__(self, api_key=None, model="llama-3.3-70b-versatile"):
+    def __init__(self, api_key=None, model="gpt-4o"):
         self.api_key = api_key
         self.model = model
         if HAS_OPENAI and self.api_key:
             self.client = AsyncOpenAI(
-                api_key=self.api_key,
-                base_url="https://api.groq.com/openai/v1"
+                api_key=self.api_key
             )
         else:
             self.client = None

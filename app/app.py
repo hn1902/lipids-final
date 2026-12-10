@@ -13,6 +13,7 @@ Running:
   python -m shiny run --port 8000 app/app.py
 """
 
+import asyncio
 import io
 import os
 import pandas as pd
@@ -144,6 +145,8 @@ try:
         filter_non_lipids,
         suggest_cohort_mapping,
         coerce_bool_series,
+        compute_missing_summary,
+        handle_missing_values,
     )
 except ImportError:
     from preprocessing import (
@@ -151,6 +154,8 @@ except ImportError:
         filter_non_lipids,
         suggest_cohort_mapping,
         coerce_bool_series,
+        compute_missing_summary,
+        handle_missing_values,
     )
 
 
@@ -186,7 +191,7 @@ def bulk_export_controls(tab_id):
                     }, selected="eps"),
                     style="width: 220px; display: inline-block; margin-bottom: 0;"
                 ),
-                ui.download_button(f"dl_zip_{tab_id}", "Download All (ZIP)", class_="btn-sm btn-primary ms-2"),
+                ui.output_ui(f"bulk_dl_btn_{tab_id}"),
                 style="display: flex; align-items: center; justify-content: flex-end;"
             ),
             col_widths=(8, 4),
@@ -322,6 +327,25 @@ app_ui = ui.page_navbar(
                       ui.input_checkbox("keep_lipids_only",
                                         "Keep only lipid species (remove vitamins, unknowns)",
                                         value=True),
+                      ui.hr(),
+                      ui.h6("Missing Data Handling"),
+                      ui.input_select(
+                          "missing_mode",
+                          "Missing value strategy:",
+                          {
+                              "smart_b": "Smart Group-Aware Filter + Half-Minimum Imputation (Recommended)",
+                              "option_a": "Ignore Missing (NaN) in Averages & Stats",
+                              "legacy_zero": "Replace with 0 (Legacy)",
+                          },
+                          selected="smart_b",
+                      ),
+                      ui.input_checkbox(
+                          "treat_zero_as_missing",
+                          "Also treat 0 values as missing",
+                          value=False,
+                      ),
+                      ui.h6("Columns with Missing / Zero Data", class_="mt-3"),
+                      ui.output_data_frame("tbl_missing_cols"),
                       ui.hr(),
                       ui.h6("Preprocessing Report"),
                       ui.output_ui("preprocess_report"),
@@ -712,7 +736,7 @@ app_ui = ui.page_navbar(
         ui.layout_sidebar(
             ui.sidebar(
                 ui.h5("Report Settings"),
-                ui.input_password("ai_api_key", "Groq API Key:", value=""),
+                ui.input_password("ai_api_key", "OpenAI API Key:", value=""),
                 ui.input_select("ai_audience", "Target Audience:", 
                                 choices=["Layperson", "Clinician", "Researcher"],
                                 selected="Researcher"),
@@ -776,10 +800,32 @@ def server(input: Inputs, output: Outputs, session: Session):
     #  REACTIVE CALCULATIONS                                               #
     # ------------------------------------------------------------------ #
 
+    _plot_export_lock = asyncio.Lock()
+
+    def _save_fig_bytes(fig, fmt, dpi_val=None):
+        buf = io.BytesIO()
+        if fmt == "eps":
+            fig.savefig(buf, format="eps", bbox_inches="tight")
+        elif fmt == "pdf":
+            fig.savefig(buf, format="pdf", bbox_inches="tight")
+        elif fmt == "svg":
+            fig.savefig(buf, format="svg", bbox_inches="tight")
+        else:
+            fig.savefig(buf, format="png", dpi=dpi_val or 300, bbox_inches="tight")
+        return buf.getvalue()
+
+    def _csv_or_notice(df, empty_msg, index=False):
+        if df is None or df.empty:
+            ui.notification_show(empty_msg, type="warning", duration=4)
+            return f'Info\n"{empty_msg}"\n'
+        return df.to_csv(index=index)
+
     current_enlarged_plot = reactive.value(None)
 
-    # Reactive value to hold preprocessing report lines for the UI
+    # Reactive value to hold preprocessing report lines & missing-data table for the UI
     _preprocess_report_lines = reactive.value([])
+    _missing_summary_df = reactive.value(pd.DataFrame())
+    _missing_action_note = reactive.value("")
 
     # AI Report State
     ai_report_markdown = reactive.value("Click **Generate Report** to begin.")
@@ -819,10 +865,12 @@ def server(input: Inputs, output: Outputs, session: Session):
         # Try to get stats if computed
         df_stats = pd.DataFrame()
         df_pw_stats = pd.DataFrame()
+        df_perbin_stats = pd.DataFrame()
         try:
             with reactive.isolate():
                 from shiny.types import SilentException, SilentCancelOutputException
                 df_stats, df_pw_stats = stat_result()
+                df_perbin_stats = pw_stat_result()
         except Exception:
             pass
             
@@ -873,7 +921,9 @@ def server(input: Inputs, output: Outputs, session: Session):
                 u_data=u_data,
                 h_data=h_data,
                 l_data=l_data,
-                odd_chain=odd_chain
+                odd_chain=odd_chain,
+                df_exps=df_exps(),
+                df_perbin_stats=df_perbin_stats,
             )
         except Exception as e:
             ai_report_markdown.set(f"⚠️ **Error building context:** {str(e)}")
@@ -884,9 +934,9 @@ def server(input: Inputs, output: Outputs, session: Session):
         # Generate Report
         try:
             import os
-            api_key = input.ai_api_key() or os.environ.get("GROQ_API_KEY", "")
+            api_key = input.ai_api_key() or os.environ.get("OPENAI_API_KEY", "")
             if not api_key:
-                ai_report_markdown.set("⚠️ **Error:** No Groq API Key provided. Please enter it in the sidebar or set the GROQ_API_KEY environment variable.")
+                ai_report_markdown.set("⚠️ **Error:** No OpenAI API Key provided. Please enter it in the sidebar or set the OPENAI_API_KEY environment variable.")
                 return
             llm = ReportGenerator(api_key=api_key)
         except Exception as e:
@@ -905,11 +955,17 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.download(filename="lipidomics_report.md")
     def dl_report_md():
-        yield ai_report_markdown()
+        txt = ai_report_markdown() or ""
+        if txt.startswith("Click **Generate Report**") or txt.startswith("⏳"):
+            ui.notification_show("Generate a report first before downloading.", type="warning", duration=4)
+        yield txt
         
     @render.download(filename="lipidomics_report.txt")
     def dl_report_txt():
-        yield ai_report_markdown()
+        txt = ai_report_markdown() or ""
+        if txt.startswith("Click **Generate Report**") or txt.startswith("⏳"):
+            ui.notification_show("Generate a report first before downloading.", type="warning", duration=4)
+        yield txt
 
     @render.ui
     def ai_report_content():
@@ -935,21 +991,32 @@ def server(input: Inputs, output: Outputs, session: Session):
                     idx_col=adv_idx,
                     num_idx=int(num_idx) if num_idx else 0,
                     skip_rows=int(skip) if skip else 0,
+                    preserve_nan=True,
                 )
                 _preprocess_report_lines.set(report.summary_lines())
+                if report.missing_summary:
+                    ms_df = pd.DataFrame(report.missing_summary).sort_values(
+                        ["Missing (NaN)", "Zero (0)"], ascending=False
+                    ).reset_index(drop=True)
+                    _missing_summary_df.set(ms_df)
+                else:
+                    _missing_summary_df.set(compute_missing_summary(df))
                 if df.empty and report.warnings:
                     ui.notification_show(
                         "Robust preprocessing returned empty data. "
                         "Falling back to legacy loader.",
                         type="warning", duration=6,
                     )
-                    return load_and_deduplicate_data_v2(
+                    df_fb = load_and_deduplicate_data_v2(
                         files,
                         idx_col=adv_idx,
                         num_idx=int(num_idx) if num_idx else 0,
                         skip_rows=int(skip) if skip else 0,
                         sheet_name=sheet_name,
+                        preserve_nan=True,
                     )
+                    _missing_summary_df.set(compute_missing_summary(df_fb))
+                    return df_fb
                 return df
             except Exception as e:
                 ui.notification_show(
@@ -961,24 +1028,30 @@ def server(input: Inputs, output: Outputs, session: Session):
                     [f"⚠ Preprocessing error: {e}",
                      "Fell back to legacy pipeline."]
                 )
-                return load_and_deduplicate_data_v2(
+                df_fb = load_and_deduplicate_data_v2(
                     files,
                     idx_col=adv_idx,
                     num_idx=int(num_idx) if num_idx else 0,
                     skip_rows=int(skip) if skip else 0,
                     sheet_name=sheet_name,
+                    preserve_nan=True,
                 )
+                _missing_summary_df.set(compute_missing_summary(df_fb))
+                return df_fb
         else:
             _preprocess_report_lines.set(
                 ["Robust preprocessing disabled — using legacy loader."]
             )
-            return load_and_deduplicate_data_v2(
+            df_leg = load_and_deduplicate_data_v2(
                 files,
                 idx_col=adv_idx,
                 num_idx=int(num_idx) if num_idx else 0,
                 skip_rows=int(skip) if skip else 0,
                 sheet_name=sheet_name,
+                preserve_nan=True,
             )
+            _missing_summary_df.set(compute_missing_summary(df_leg))
+            return df_leg
 
     @reactive.effect
     def _update_sheet_choices():
@@ -1053,6 +1126,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         
         _cohort_mapping_df.set(mapping)
         _cohort_confirmed.set(False)
+        _qc_run.set(False)
         _cohort_confidence.set(conf)
 
     @reactive.effect
@@ -1076,6 +1150,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         
         _cohort_mapping_df.set(mapping)
         _cohort_confirmed.set(False)
+        _qc_run.set(False)
         _cohort_confidence.set(conf)
 
     @reactive.calc
@@ -1172,8 +1247,39 @@ def server(input: Inputs, output: Outputs, session: Session):
         kw_raw = input.blank_keywords()
         bkw = [k.strip() for k in kw_raw.split(",") if k.strip()] if kw_raw else None
 
-        return filter_data(dr, dm, filter_hg=fhg, min_chain=mc, max_unsat=mu,
-                           remove_blank=rb, blank_threshold=bth, blank_keywords=bkw)
+        dr_filt, dm_filt = filter_data(
+            dr, dm, filter_hg=fhg, min_chain=mc, max_unsat=mu,
+            remove_blank=rb, blank_threshold=bth, blank_keywords=bkw
+        )
+
+        # --- Missing value handling ---
+        m_mode = input.missing_mode()
+        treat_zero = bool(input.treat_zero_as_missing())
+        exps = df_exps() if m_mode == "smart_b" else None
+        dr_filt, m_info = handle_missing_values(
+            dr_filt,
+            df_exps=exps,
+            mode=m_mode,
+            treat_zero_as_missing=treat_zero,
+        )
+        if not dr_filt.empty:
+            dm_filt = dm_filt[dm_filt["Sample Name"].isin(set(dr_filt["Sample Name"]))].copy()
+
+        if m_mode == "smart_b":
+            _missing_action_note.set(
+                f"Missing handling (Smart Filter + Half-Min): dropped {m_info.get('dropped_rows', 0)} sparse lipid(s), "
+                f"imputed {m_info.get('imputed_cells', 0)} cell(s) with {m_info.get('fill_value', 0):.4g}."
+            )
+        elif m_mode == "option_a":
+            _missing_action_note.set(
+                f"Missing handling (Ignore NaN): kept {m_info.get('remaining_nan', 0)} cell(s) as NaN in averages & stats."
+            )
+        else:
+            _missing_action_note.set(
+                f"Missing handling (Legacy 0-fill): replaced {m_info.get('imputed_cells', 0)} cell(s) with 0."
+            )
+
+        return dr_filt, dm_filt
 
     @reactive.calc
     def df_raw_filt():
@@ -1214,9 +1320,14 @@ def server(input: Inputs, output: Outputs, session: Session):
     def pca_result():
         print("DEBUG: pca_result() called", flush=True)
         dc = df_cohort()
+        dp = df_p()
         if dc.empty:
             return pd.DataFrame(), [], pd.DataFrame()
-        return perform_pca(dc)
+        if not dp.empty and input.wt_cas9_mode():
+            allowed = set(dc.columns)
+            keep_mask = [c == "Sample Name" or c in allowed for c in dp.columns]
+            dp = dp.loc[:, keep_mask]
+        return perform_pca(dc, df_p=dp)
 
     @reactive.calc
     def cl_data():
@@ -1269,7 +1380,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                    "Acyl Chain Length": "Acyl Chain Length",
                    "Unsaturation": "Unsaturation"}
         var        = var_map.get(input.stat_var(), "Head Group 2")
-        alpha      = float(input.stat_alpha())
+        alpha      = float(input.stat_alpha() or 0.05)
         correction = input.stat_correction()
         return statistical_analysis_v2(dm, dp, dc, var, alpha, correction)
 
@@ -1286,7 +1397,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                    "Unsaturation": "Unsaturation"}
         var    = var_map.get(input.stat_var(), "Head Group 2")
         ctrl   = input.stat_ctrl()
-        alpha  = float(input.stat_alpha())
+        alpha  = float(input.stat_alpha() or 0.05)
         corr   = input.stat_correction()
         return pointwise_stat_test(dm, dp, var, ctrl, alpha, corr)
 
@@ -1325,7 +1436,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         if not _cohort_confirmed(): return pd.DataFrame(), pd.DataFrame()
         input.btn_run_insights()
         ctrl  = input.ins_ctrl()
-        top_n = int(input.ins_top_n())
+        top_n = int(input.ins_top_n() or 20)
         return summarise_top_changes(df_meta(), df_p(), df_cohort(), ctrl, top_n)
 
     # ------------------------------------------------------------------ #
@@ -1438,17 +1549,30 @@ def server(input: Inputs, output: Outputs, session: Session):
         dr = df_raw_filt()
         dm = df_meta()
         if dr.empty:
-            yield ""; return
+            yield _csv_or_notice(dr, "Upload a file first before downloading filtered data.")
+            return
         try:
             out = dm.merge(dr, on="Sample Name")
         except Exception:
             out = dr
-        yield out.to_csv(index=False)
+        yield _csv_or_notice(out, "No filtered data available to download.")
 
+
+    @render.data_frame
+    def tbl_missing_cols():
+        if raw_df().empty:
+            return render.DataGrid(pd.DataFrame({"Info": ["Upload a file to inspect missing data."]}))
+        ms = _missing_summary_df()
+        if ms is None or ms.empty:
+            return render.DataGrid(pd.DataFrame({"Info": ["No missing (NaN) or zero (0) cells detected in any column."]}))
+        return render.DataGrid(ms, width="100%")
 
     @render.ui
     def preprocess_report():
-        lines = _preprocess_report_lines()
+        lines = list(_preprocess_report_lines())
+        note = _missing_action_note()
+        if note:
+            lines.append(note)
         if not lines:
             return ui.p("No preprocessing report yet — upload a file to begin.",
                         class_="text-muted small")
@@ -1470,7 +1594,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.download(filename="pca_scores.csv")
     def dl_pca_scores():
         df_pca, _, _ = pca_result()
-        yield df_pca.to_csv() if not df_pca.empty else ""
+        yield _csv_or_notice(df_pca, "Upload data first to generate PCA scores.", index=True)
 
 
     @render.download(filename="pca_variance.csv")
@@ -1478,7 +1602,8 @@ def server(input: Inputs, output: Outputs, session: Session):
         import numpy as np
         _, var, _ = pca_result()
         if len(var) == 0:
-            yield ""; return
+            yield _csv_or_notice(pd.DataFrame(), "Upload data first to generate PCA variance.")
+            return
         dv = pd.DataFrame({"PC": [f"PC{i+1}" for i in range(len(var))],
                            "Variance": var,
                            "Cumulative": np.cumsum(var)})
@@ -1578,19 +1703,17 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.download(filename="anova_results.csv")
     def dl_anova():
         anova_df, _ = stat_result()
-        yield (anova_df.to_csv(index=False)
-               if anova_df is not None and not anova_df.empty else "")
+        yield _csv_or_notice(anova_df, "Run statistical analysis first before downloading ANOVA results.")
 
     @render.download(filename="posthoc_results.csv")
     def dl_posthoc():
         _, ph_df = stat_result()
-        yield (ph_df.to_csv(index=False)
-               if ph_df is not None and not ph_df.empty else "")
+        yield _csv_or_notice(ph_df, "No significant post-hoc comparisons available to download.")
 
     @render.download(filename="perbin_stat.csv")
     def dl_pw_stat():
         df = pw_stat_result()
-        yield (df.to_csv(index=False) if df is not None and not df.empty else "")
+        yield _csv_or_notice(df, "Run statistical analysis with a control cohort selected first.")
 
     # ------------------------------------------------------------------ #
     #  TAB 8 — SUB-GROUPS                                                  #
@@ -1638,14 +1761,15 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.download(filename="global_changes.csv")
     def dl_global_changes():
         global_df, _ = insights_result()
-        yield (global_df.to_csv(index=False)
-               if global_df is not None and not global_df.empty else "")
+        yield _csv_or_notice(global_df, "Click 'Run Insights' with a control cohort selected first.")
 
     @render.download(filename="specific_changes.csv")
     def dl_specific_changes():
         _, spec_df = insights_result()
-        yield (spec_df.to_csv(index=False)
-               if spec_df is not None and not spec_df.empty else "")
+        mut_filter = _safe_input("ins_mut_filter", "(all)")
+        if spec_df is not None and not spec_df.empty and mut_filter and mut_filter != "(all)":
+            spec_df = spec_df[spec_df["Mutation"] == mut_filter]
+        yield _csv_or_notice(spec_df, "Click 'Run Insights' with a control cohort selected first.")
 
     def _safe_input(name, default=None):
         try:
@@ -1712,6 +1836,16 @@ def server(input: Inputs, output: Outputs, session: Session):
         if dm.empty or dp.empty or not ctrl: return _empty_plot("Select a control cohort")
         return plot_fold_change_heatmap(fold_change(dm, dp, "Head Group", ctrl), f"Lipid Class log FC vs {ctrl}")
 
+    def _volcano_plot():
+        from shiny.types import SilentException, SilentCancelOutputException
+        try:
+            vd = volcano_data()
+        except (SilentException, SilentCancelOutputException):
+            return _empty_plot("Run statistics first")
+        if vd is None:
+            return _empty_plot("Run statistics first")
+        return plot_volcano(vd[0], vd[1], vd[2])
+
     plot_registry = {
         # PCA Tab
         "plt_pca_var": lambda: plot_pca_variance(pca_result()[1]),
@@ -1767,9 +1901,9 @@ def server(input: Inputs, output: Outputs, session: Session):
         "plt_pca_scree": lambda: plot_pca_scree(pca_result()[1]),
         "plt_pca_loadings": lambda: plot_pca_loadings(pca_result()[2], pca_result()[1]),
         "plt_pca_dendro": lambda: plot_cohort_dendrogram(df_cohort()) if not df_cohort().empty else _empty_plot(),
-        "plt_volcano": lambda: plot_volcano(volcano_data()[0], volcano_data()[1], volcano_data()[2]) if volcano_data() is not None else _empty_plot("Run statistics first"),
-        "plt_lipid_box": lambda: plot_lipid_boxplot(df_p(), df_exps(), input.selected_lipid()) if not df_p().empty and _cohort_confirmed() and hasattr(input, 'selected_lipid') and input.selected_lipid() else _empty_plot("Select a lipid"),
-        "plt_rep_corr": lambda: plot_replicate_correlation(df_p(), df_exps()) if not df_p().empty else _empty_plot(),
+        "plt_volcano": _volcano_plot,
+        "plt_lipid_box": lambda: plot_lipid_boxplot(df_p(), df_exps(), _safe_input("selected_lipid")) if not df_p().empty and _cohort_confirmed() and _safe_input("selected_lipid") else _empty_plot("Select a lipid"),
+        "plt_rep_corr": lambda: plot_replicate_correlation(df_p(), df_exps()) if (_cohort_confirmed() and _qc_run() and not df_p().empty) else _empty_plot("Click 'Run QC' above to generate correlation matrix"),
     }
 
     plot_metadata = {
@@ -1880,25 +2014,30 @@ def server(input: Inputs, output: Outputs, session: Session):
         if not pid:
             return ui.p("No plot selected")
         
-        # Get figure from registry
-        fig = plot_registry[pid]()
-        
-        # Check hybrid enlargement strategy
-        is_heatmap = pid in HEATMAPS
-        
-        if is_heatmap:
-            buf = io.BytesIO()
-            fig.savefig(buf, format="png", dpi=600, bbox_inches="tight")
-            plt.close(fig)
-            img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-            return ui.HTML(f'<img src="data:image/png;base64,{img_b64}" style="width: 100%; height: auto;" />')
-        else:
-            buf = io.StringIO()
-            fig.savefig(buf, format="svg", bbox_inches="tight")
-            plt.close(fig)
-            svg_data = buf.getvalue()
-            svg_data = svg_data.replace('<svg ', '<svg style="width: 100%; height: auto;" ', 1)
-            return ui.HTML(svg_data)
+        fig = None
+        try:
+            # Get figure from registry
+            fig = plot_registry[pid]()
+            
+            # Check hybrid enlargement strategy
+            is_heatmap = pid in HEATMAPS
+            
+            if is_heatmap:
+                buf = io.BytesIO()
+                fig.savefig(buf, format="png", dpi=600, bbox_inches="tight")
+                img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+                return ui.HTML(f'<img src="data:image/png;base64,{img_b64}" style="width: 100%; height: auto;" />')
+            else:
+                buf = io.StringIO()
+                fig.savefig(buf, format="svg", bbox_inches="tight")
+                svg_data = buf.getvalue()
+                svg_data = svg_data.replace('<svg ', '<svg style="width: 100%; height: auto;" ', 1)
+                return ui.HTML(svg_data)
+        except Exception as e:
+            return ui.p(f"Unable to render plot: {e}", class_="text-danger")
+        finally:
+            if fig is not None:
+                plt.close(fig)
 
     # Helper function to generate download renderers dynamically
     def make_download_handler(pid, fmt, dpi_val=None):
@@ -1911,35 +2050,28 @@ def server(input: Inputs, output: Outputs, session: Session):
         else:
             fname = f"{base_name}.{ext}"
             
-        def download_fn():
+        async def download_fn():
             import sys, traceback
+            fig = None
             try:
-                print(f"ENTERED DOWNLOAD: {pid} FORMAT: {fmt}", file=sys.stderr, flush=True)
-                if meta["gated"] and not _cohort_confirmed():
-                    print("COHORT NOT CONFIRMED - YIELDING EMPTY", file=sys.stderr, flush=True)
-                    yield b""
-                    return
-                print(f"CALLING REGISTRY FOR {pid}", file=sys.stderr, flush=True)
-                fig = plot_registry[pid]()
-                print("FIG GENERATED", file=sys.stderr, flush=True)
-
-                buf = io.BytesIO()
-                if fmt == "eps":
-                    fig.savefig(buf, format="eps", bbox_inches="tight")
-                elif fmt == "pdf":
-                    fig.savefig(buf, format="pdf", bbox_inches="tight")
-                elif fmt == "svg":
-                    fig.savefig(buf, format="svg", bbox_inches="tight")
-                else:
-                    fig.savefig(buf, format="png", dpi=dpi_val, bbox_inches="tight")
-                plt.close(fig)
-                print(f"BUFFER SIZE: {len(buf.getvalue())}", file=sys.stderr, flush=True)
-                yield buf.getvalue()
+                async with _plot_export_lock:
+                    with reactive.isolate():
+                        if meta["gated"] and not _cohort_confirmed():
+                            ui.notification_show("Confirm cohort mapping before downloading this plot.", type="warning", duration=4)
+                            fig = _empty_plot("Cohort mapping not yet confirmed")
+                        else:
+                            fig = plot_registry[pid]()
+                    if fig is None:
+                        fig = _empty_plot("No plot data available")
+                    data = await asyncio.to_thread(_save_fig_bytes, fig, fmt, dpi_val)
+                yield data
             except Exception as e:
-                import sys, traceback
                 print(f"EXCEPTION IN DOWNLOAD {pid}: {e}", file=sys.stderr, flush=True)
                 traceback.print_exc(file=sys.stderr)
                 raise
+            finally:
+                if fig is not None:
+                    plt.close(fig)
         
         download_fn.__name__ = f"dl_{pid}_{fmt}"
         return render.download(filename=fname)(download_fn)
@@ -2568,52 +2700,114 @@ def server(input: Inputs, output: Outputs, session: Session):
         output(make_download_handler(plot_id, "svg"), id=f"dl_{plot_id}_svg")
         output(make_download_handler(plot_id, "eps"), id=f"dl_{plot_id}_eps")
 
+    # Helper function to render the Bulk Export button (disabled until plots are ready)
+    def make_bulk_btn_renderer(tab_name, pids):
+        @render.ui
+        def bulk_btn_fn():
+            if df_cohort().empty:
+                return ui.tags.button(
+                    "Download All (Upload Data First)",
+                    class_="btn btn-sm btn-outline-secondary disabled ms-2",
+                    type="button",
+                    disabled=True,
+                )
+            has_unlocked = any(
+                not plot_metadata[pid]["gated"] or _cohort_confirmed()
+                for pid in pids
+            )
+            if not has_unlocked:
+                return ui.tags.button(
+                    "Download All (Confirm Cohorts First)",
+                    class_="btn btn-sm btn-outline-secondary disabled ms-2",
+                    type="button",
+                    disabled=True,
+                )
+            if tab_name == "stat":
+                from shiny.types import SilentException, SilentCancelOutputException
+                try:
+                    stat_ready = volcano_data() is not None
+                except (SilentException, SilentCancelOutputException):
+                    stat_ready = False
+                if not stat_ready:
+                    return ui.tags.button(
+                        "Download All (Run Analysis First)",
+                        class_="btn btn-sm btn-outline-secondary disabled ms-2",
+                        type="button",
+                        disabled=True,
+                    )
+            return ui.download_button(
+                f"dl_zip_{tab_name}", "Download All (ZIP)", class_="btn-sm btn-primary ms-2"
+            )
+        return bulk_btn_fn
+
     # Helper function to generate tab bulk ZIP downloads
     def make_zip_handler(tab_name, pids):
         import zipfile
-        def zip_fn():
+        async def zip_fn():
             import sys, traceback
             try:
-                fmt = getattr(input, f"bulk_fmt_{tab_name}")()
+                with reactive.isolate():
+                    fmt = _safe_input(f"bulk_fmt_{tab_name}", "eps") or "eps"
+                    confirmed = _cohort_confirmed()
+                    qc_ready = _qc_run()
                 ext = "eps" if fmt == "eps" else ("svg" if fmt == "svg" else ("pdf" if fmt == "pdf" else "png"))
-                
+                dpi_val = 600 if fmt == "png600" else (300 if fmt == "png300" else None)
+
+                ui.notification_show(
+                    f"Preparing {tab_name.upper()} ZIP archive ({fmt.upper()})...",
+                    type="message", duration=4,
+                )
+
                 zip_buffer = io.BytesIO()
-                with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-                    for pid in pids:
-                        meta = plot_metadata[pid]
-                        if meta["gated"] and not _cohort_confirmed():
-                            continue
-                            
-                        try:
-                            fig = plot_registry[pid]()
-                            
-                            # If plot_registry returns None due to another error internally
-                            if fig is None:
-                                zip_file.writestr(f"ERROR_{pid}.txt", "Plot returned None.")
+                written_count = 0
+                skipped_notes = []
+
+                async with _plot_export_lock:
+                    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
+                        for pid in pids:
+                            meta = plot_metadata[pid]
+                            if meta["gated"] and not confirmed:
+                                skipped_notes.append(f"{meta['filename']}: skipped (cohort mapping not confirmed).")
                                 continue
-                                
-                            img_buf = io.BytesIO()
-                            if fmt == "png300":
-                                fig.savefig(img_buf, format="png", dpi=300, bbox_inches="tight")
-                            elif fmt == "png600":
-                                fig.savefig(img_buf, format="png", dpi=600, bbox_inches="tight")
-                            elif fmt == "pdf":
-                                fig.savefig(img_buf, format="pdf", bbox_inches="tight")
-                            elif fmt == "svg":
-                                fig.savefig(img_buf, format="svg", bbox_inches="tight")
-                            elif fmt == "eps":
-                                fig.savefig(img_buf, format="eps", bbox_inches="tight")
-                            plt.close(fig)
-                            
-                            zip_file.writestr(f"{meta['filename']}.{ext}", img_buf.getvalue())
-                        except Exception as e:
-                            import traceback
-                            error_msg = f"Error generating {pid}: {str(e)}\n\n{traceback.format_exc()}"
-                            zip_file.writestr(f"ERROR_{pid}.txt", error_msg)
-                            
+                            if pid == "plt_rep_corr" and not qc_ready:
+                                skipped_notes.append(f"{meta['filename']}: skipped (click 'Run QC' on the PCA tab first).")
+                                continue
+                            if pid == "plt_volcano":
+                                from shiny.types import SilentException, SilentCancelOutputException
+                                try:
+                                    with reactive.isolate():
+                                        if volcano_data() is None:
+                                            skipped_notes.append(f"{meta['filename']}: skipped (click 'Run Analysis' on the Statistics tab first).")
+                                            continue
+                                except (SilentException, SilentCancelOutputException):
+                                    skipped_notes.append(f"{meta['filename']}: skipped (click 'Run Analysis' on the Statistics tab first).")
+                                    continue
+
+                            fig = None
+                            try:
+                                with reactive.isolate():
+                                    fig = plot_registry[pid]()
+                                if fig is None:
+                                    zip_file.writestr(f"ERROR_{pid}.txt", "Plot returned None.")
+                                    continue
+                                img_bytes = await asyncio.to_thread(_save_fig_bytes, fig, fmt, dpi_val)
+                                zip_file.writestr(f"{meta['filename']}.{ext}", img_bytes)
+                                written_count += 1
+                            except Exception as e:
+                                error_msg = f"Error generating {pid}: {str(e)}\n\n{traceback.format_exc()}"
+                                zip_file.writestr(f"ERROR_{pid}.txt", error_msg)
+                            finally:
+                                if fig is not None:
+                                    plt.close(fig)
+                            await asyncio.sleep(0)
+
+                        if skipped_notes:
+                            zip_file.writestr("SKIPPED_PLOTS.txt", "\n".join(skipped_notes) + "\n")
+                        elif written_count == 0:
+                            zip_file.writestr("INFO.txt", "No plots were available for export.\n")
+
                 yield zip_buffer.getvalue()
             except Exception as e:
-                import sys, traceback
                 print(f"EXCEPTION IN ZIP DOWNLOAD {tab_name}: {e}", file=sys.stderr, flush=True)
                 traceback.print_exc(file=sys.stderr)
                 raise
@@ -2621,7 +2815,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         zip_fn.__name__ = f"dl_zip_{tab_name}"
         return render.download(filename=f"lipidomics_{tab_name}_plots.zip")(zip_fn)
 
-    # Register ZIP downloads for all 6 tabs
+    # Register ZIP downloads for all 8 tabs
     tabs_plots = {
         "pca": ["plt_pca_var", "plt_pca_2d", "plt_pca_3d", "plt_pca_ellipse", "plt_pca_scree", "plt_pca_loadings", "plt_pca_dendro", "plt_rep_corr"],
         "cl": ["plt_cl_kde", "plt_cl_zscore", "plt_cl_corr", "plt_cl_prop", "plt_cl_fc", "plt_cl_gauss", "plt_odd_chain", "plt_odd_cl_kde", "plt_cl_ge50", "plt_cl_le30", "plt_cl_le20"],
@@ -2634,6 +2828,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     }
     
     for tname, pids in tabs_plots.items():
+        output(make_bulk_btn_renderer(tname, pids), id=f"bulk_dl_btn_{tname}")
         output(make_zip_handler(tname, pids), id=f"dl_zip_{tname}")
 
 

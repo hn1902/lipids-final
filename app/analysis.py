@@ -224,12 +224,12 @@ def make_df_p(df_raw, df_exps):
     -------
     pd.DataFrame  columns = ['Sample Name', Mutation1, Mutation2, ...]
     """
+    keep = ["Sample Name"] + df_exps["Exp"].tolist()
+    keep = [c for c in keep if c in df_raw.columns]
+    df = df_raw[keep].copy()
     rename_map = dict(zip(df_exps["Exp"], df_exps["Mutation"]))
-    df = df_raw.rename(columns=rename_map)
-    # Keep only Sample Name + mutation columns
-    keep = ["Sample Name"] + df_exps["Mutation"].tolist()
-    keep = [c for c in keep if c in df.columns]
-    return df[keep]
+    df = df.rename(columns=rename_map)
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -442,15 +442,15 @@ def fold_change(df_meta, df_p, var, control_mtn, drop_var=None, drop_mutation=No
 
     df_fc = df.div(df[control_mtn], axis=0)
     df_fc.fillna(1, inplace=True)
-    non_inf_max = df_fc[df_fc != np.inf].max().max()
-    df_fc.replace(np.inf, non_inf_max ** 10, inplace=True)
 
     with np.errstate(divide="ignore", invalid="ignore"):
         df_log = np.log(df_fc)
 
-    non_inf_min = df_log[df_log != -np.inf].min().min()
-    df_log.replace(-np.inf, non_inf_min * 10, inplace=True)
-    df_log.replace(np.inf, np.log(non_inf_max) * 10, inplace=True)
+    finite_vals = df_log.values[np.isfinite(df_log.values)]
+    max_abs = float(np.max(np.abs(finite_vals))) if finite_vals.size > 0 else 1.0
+    cap = max(max_abs, 1.0) * 2.0
+    df_log.replace(np.inf, cap, inplace=True)
+    df_log.replace(-np.inf, -cap, inplace=True)
 
     return df_log
 
@@ -701,33 +701,151 @@ def subset_headgroup_by_unsat(df_meta, df_cohort, condition):
 
 
 # ---------------------------------------------------------------------------
-# PCA (on the cohort-level data)
+# Sample normalization & log2 transformation helpers (PCA & Statistics)
 # ---------------------------------------------------------------------------
 
-def perform_pca(df_cohort):
+def _normalize_and_log2_matrix(df_values):
     """
-    PCA on cohort-aggregated data.
+    Normalize each sample column to parts-per-million (sum = 1e6) to remove
+    sample-loading differences, then apply log2(x + 1) transformation.
+    Preserves duplicate column names safely via NumPy array operations.
+    """
+    vals = df_values.apply(pd.to_numeric, errors="coerce").fillna(0.0).values.astype(float)
+    col_sums = vals.sum(axis=0)
+    safe_sums = np.where(col_sums > 0, col_sums, 1.0)
+    norm_vals = (vals / safe_sums) * 1e6
+    return np.log2(norm_vals + 1.0)
 
-    df_cohort : index=Sample Name, cols=mutations
+
+def _aggregate_bin_replicates_log2(df_meta, df_p, df_cohort, var):
+    """
+    Aggregate per-replicate abundances into bins of `var` safely using unique
+    replicate indices, normalize each replicate by total lipid abundance (x1e6),
+    log2-transform, and return a long-form DataFrame with columns:
+    [var, 'Cohort', 'Abundance'] where each row is one replicate in one bin.
+    """
+    if df_p is not None and not df_p.empty:
+        exp_cols = [c for c in df_p.columns if c != "Sample Name"]
+        if exp_cols:
+            dp_vals = df_p.drop(columns=["Sample Name"], errors="ignore").apply(
+                pd.to_numeric, errors="coerce"
+            ).values.astype(float)
+            col_sums = np.nansum(dp_vals, axis=0)
+            safe_sums = np.where(col_sums > 0, col_sums, 1.0)
+            dp_norm = pd.DataFrame(dp_vals / safe_sums, index=df_p.index)
+            rep_indices = list(range(len(exp_cols)))
+            dp_norm.columns = rep_indices
+            dp_norm.insert(0, "Sample Name", df_p["Sample Name"].values)
+
+            merged = df_meta[["Sample Name", var]].merge(dp_norm, on="Sample Name")
+            grouped = merged.groupby(var)[rep_indices].sum(min_count=1)
+            # Scale normalized bin sums (x1e6) and apply log2(x + 1), preserving NaN
+            with np.errstate(invalid="ignore"):
+                log_arr = np.log2(grouped.values * 1e6 + 1.0)
+            grouped_log2 = pd.DataFrame(
+                log_arr,
+                index=grouped.index,
+                columns=rep_indices,
+            ).reset_index()
+
+            df_long = grouped_log2.melt(
+                id_vars=[var],
+                value_vars=rep_indices,
+                var_name="RepIdx",
+                value_name="Abundance",
+            ).dropna(subset=["Abundance"])
+            rep_to_cohort = dict(enumerate(exp_cols))
+            df_long["Cohort"] = df_long["RepIdx"].map(rep_to_cohort)
+            return df_long.drop(columns=["RepIdx"])
+
+    if df_cohort is None or df_cohort.empty:
+        return pd.DataFrame()
+
+    dc = df_cohort.copy()
+    dc_vals = dc.apply(pd.to_numeric, errors="coerce").values.astype(float)
+    col_sums = np.nansum(dc_vals, axis=0)
+    safe_sums = np.where(col_sums > 0, col_sums, 1.0)
+    dc_norm = pd.DataFrame(dc_vals / safe_sums, index=dc.index, columns=dc.columns).reset_index()
+    cohort_cols = list(df_cohort.columns)
+    merged = df_meta[["Sample Name", var]].merge(dc_norm, on="Sample Name")
+    grouped = merged.groupby(var)[cohort_cols].sum(min_count=1)
+    with np.errstate(invalid="ignore"):
+        log_arr = np.log2(grouped.values * 1e6 + 1.0)
+    grouped_log2 = pd.DataFrame(
+        log_arr,
+        index=grouped.index,
+        columns=cohort_cols,
+    ).reset_index()
+    return grouped_log2.melt(
+        id_vars=[var],
+        value_vars=cohort_cols,
+        var_name="Cohort",
+        value_name="Abundance",
+    ).dropna(subset=["Abundance"])
+
+
+# ---------------------------------------------------------------------------
+# PCA (unified replicate-level normalized+log2 space, with cohort fallback)
+# ---------------------------------------------------------------------------
+
+def perform_pca(df_cohort, df_p=None):
+    """
+    PCA on sample-normalized, log2-transformed data.
+
+    When `df_p` (replicate-level data) is provided, fits ONE unified PCA on all
+    replicates so scores, variance, loadings, and replicate scatter ellipses
+    share the exact same coordinate space, and returns cohort centroids in `df_pca`.
+    Falls back to `df_cohort` if `df_p` is not provided.
 
     Returns
     -------
-    df_pca   : DataFrame  index=mutations, cols=PC1/PC2/PC3
+    df_pca   : DataFrame  index=mutations (cohorts), cols=PC1/PC2/PC3
     variance : array
     loadings : DataFrame
     """
+    if df_p is not None and not df_p.empty:
+        exp_cols = [c for c in df_p.columns if c != "Sample Name"]
+        if len(exp_cols) >= 2:
+            df_vals = df_p.drop(columns=["Sample Name"], errors="ignore")
+            X_log = _normalize_and_log2_matrix(df_vals).T  # n_replicates x n_lipids
+            n_components = min(3, X_log.shape[0], X_log.shape[1])
+            if n_components >= 1:
+                X_scaled = StandardScaler().fit_transform(X_log)
+                pca = PCA(n_components=n_components)
+                rep_scores = pca.fit_transform(X_scaled)
+                cols = [f"PC{i+1}" for i in range(n_components)]
+
+                df_reps = pd.DataFrame(rep_scores, columns=cols)
+                df_reps["Mutation"] = exp_cols
+                # Preserve cohort order from df_cohort if available
+                cohort_order = (
+                    [c for c in df_cohort.columns if c in set(exp_cols)]
+                    if df_cohort is not None and not df_cohort.empty
+                    else list(dict.fromkeys(exp_cols))
+                )
+                df_pca = df_reps.groupby("Mutation", sort=False)[cols].mean().reindex(cohort_order)
+                df_pca.index.name = "Mutation"
+
+                lipid_idx = df_p["Sample Name"].values if "Sample Name" in df_p.columns else df_p.index
+                loadings = pd.DataFrame(
+                    pca.components_.T,
+                    index=lipid_idx,
+                    columns=cols,
+                )
+                return df_pca, pca.explained_variance_ratio_, loadings
+
     if df_cohort is None or df_cohort.empty:
         return pd.DataFrame(), np.array([]), pd.DataFrame()
 
-    X      = df_cohort.T.values
+    X_log = _normalize_and_log2_matrix(df_cohort).T
     labels = df_cohort.columns.tolist()
 
-    n_components = min(3, X.shape[0], X.shape[1])
+    n_components = min(3, X_log.shape[0], X_log.shape[1])
     if n_components < 1:
         return pd.DataFrame(), np.array([]), pd.DataFrame()
 
     scaler   = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
+    X_scaled = scaler.fit_transform(X_log)
 
     pca    = PCA(n_components=n_components)
     scores = pca.fit_transform(X_scaled)
@@ -807,18 +925,12 @@ def statistical_analysis(df_meta, df_p, df_cohort, var, alpha=0.05):
     import statsmodels.formula.api as smf
     import statsmodels.api as sm
 
-    if df_meta.empty or df_cohort.empty:
+    if df_meta.empty or ((df_p is None or df_p.empty) and (df_cohort is None or df_cohort.empty)):
         return pd.DataFrame(), pd.DataFrame()
 
-    dc = df_cohort.reset_index()
-    merged = df_meta.merge(dc, on="Sample Name")
-    cohort_cols = list(df_cohort.columns)
-    df_long = merged.melt(
-        id_vars=["Sample Name", var],
-        value_vars=cohort_cols,
-        var_name="Cohort",
-        value_name="Abundance",
-    )
+    df_long = _aggregate_bin_replicates_log2(df_meta, df_p, df_cohort, var)
+    if df_long.empty:
+        return pd.DataFrame(), pd.DataFrame()
 
     levels     = df_long[var].dropna().unique()
     anova_rows = []
@@ -898,6 +1010,7 @@ def confidence_ellipse(x, y, ax, n_std=3.0, facecolor="none", **kwargs):
     x, y = np.asarray(x), np.asarray(y)
     cov     = np.cov(x, y)
     pearson = cov[0, 1] / (np.sqrt(cov[0, 0]) * np.sqrt(cov[1, 1]) + 1e-12)
+    pearson = float(np.clip(pearson, -1.0, 1.0))
     ell_radius_x = np.sqrt(1 + pearson)
     ell_radius_y = np.sqrt(1 - pearson)
     ellipse = Ellipse((0, 0), width=ell_radius_x * 2, height=ell_radius_y * 2,
@@ -1043,13 +1156,14 @@ def plot_cohort_dendrogram(df_cohort):
     from scipy.cluster.hierarchy import linkage, dendrogram
     from scipy.spatial.distance import pdist
 
-    fig, ax = plt.subplots(figsize=(max(6, len(df_cohort.columns) * 0.8 + 2), 5))
-
     if df_cohort is None or df_cohort.empty or df_cohort.shape[1] < 2:
+        fig, ax = plt.subplots(figsize=(6, 5))
         ax.text(0.5, 0.5,
                 "At least 2 cohorts required for clustering",
                 ha="center", va="center")
         return fig
+
+    fig, ax = plt.subplots(figsize=(max(6, len(df_cohort.columns) * 0.8 + 2), 5))
 
     # Transpose: rows=cohorts, cols=lipids. Fill NaN with 0.
     X = df_cohort.T.fillna(0).values
@@ -1094,8 +1208,8 @@ def plot_kde_histogram(long_df, x_col, cohort_col, title, xlabel):
     pal = sns.color_palette("tab10", n_colors=len(cohorts))
 
     for i, cohort in enumerate(cohorts):
-        sub = long_df[long_df[cohort_col] == cohort]
-        if sub["Abundance"].sum() == 0:
+        sub = long_df[long_df[cohort_col] == cohort].dropna(subset=["Abundance"])
+        if sub.empty or sub["Abundance"].sum() == 0:
             continue
         try:
             xvals = sub[x_col].astype(float)
@@ -1118,11 +1232,11 @@ def plot_zscore_heatmap(df, title, cmap="coolwarm"):
         fig, ax = plt.subplots(figsize=(6, 4))
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
     df_plot = df.fillna(0).copy()
-    df_plot.index = range(1, len(df_plot) + 1)
     g = sns.clustermap(
         df_plot,
         cmap=cmap, center=0,
         row_cluster=False, col_cluster=False,
+        yticklabels=True, xticklabels=True,
         figsize=(max(6, df_plot.shape[1] * 0.8 + 2),
                  max(4, df_plot.shape[0] * 0.4 + 2)),
         linewidths=0.3, dendrogram_ratio=(0.1, 0.15),
@@ -1136,12 +1250,11 @@ def plot_correlation_heatmap(df, title):
         fig, ax = plt.subplots(figsize=(6, 5))
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
     corr = df.T.corr()
-    corr.index = range(1, len(corr) + 1)
-    corr.columns = range(1, len(corr) + 1)
     fig, ax = plt.subplots(figsize=(max(5, len(corr) * 0.5 + 2),
                                    max(4, len(corr) * 0.5 + 1.5)))
     sns.heatmap(corr, ax=ax, cmap="coolwarm", vmin=-1, vmax=1,
                 annot=len(corr) <= 15, fmt=".2f", linewidths=0.3, square=True,
+                yticklabels=True, xticklabels=True,
                 cbar_kws={"shrink": 0.8})
     ax.set_title(title); fig.tight_layout(); return fig
 
@@ -1163,9 +1276,12 @@ def plot_replicate_correlation(df_p, df_exps):
         ax.text(0.5, 0.5, "At least 2 replicates required", ha="center", va="center")
         return fig
 
-    # Sort columns so replicates from same cohort are adjacent
-    sorted_cols = sorted(exp_cols)
-    df_sub  = df_p[sorted_cols].apply(pd.to_numeric, errors="coerce").fillna(0)
+    df_sub = df_p.drop(columns=["Sample Name"], errors="ignore")
+    # Sort columns by name using argsort to safely handle duplicate column names
+    df_sub = df_sub.iloc[:, np.argsort(df_sub.columns)]
+    df_sub = df_sub.apply(pd.to_numeric, errors="coerce").fillna(0)
+    
+    sorted_cols = df_sub.columns.tolist()
     corr_df = df_sub.corr(method="pearson")
 
     # Labels: just the cohort names
@@ -1216,12 +1332,12 @@ def plot_fold_change_heatmap(df_log, title, cmap="RdBu_r"):
         fig, ax = plt.subplots(figsize=(6, 4))
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
     data = df_log.fillna(0).copy()
-    data.index = range(1, len(data) + 1)
     vabs = max(abs(data.values.min()), abs(data.values.max()), 0.1)
     fig, ax = plt.subplots(figsize=(max(5, data.shape[1] * 0.8 + 2.5),
                                     max(4, data.shape[0] * 0.4 + 2)))
     norm = mcolors.TwoSlopeNorm(vmin=-vabs, vcenter=0, vmax=vabs)
     sns.heatmap(data, ax=ax, cmap=cmap, norm=norm, linewidths=0.3,
+                yticklabels=True, xticklabels=True,
                 cbar_kws={"shrink": 0.8, "label": "log FC"})
     ax.set_title(title); fig.tight_layout(); return fig
 
@@ -1231,10 +1347,10 @@ def plot_heatmap_general(df, title, cmap="YlOrRd", vmin=None, vmax=None):
         fig, ax = plt.subplots(figsize=(6, 4))
         ax.text(0.5, 0.5, "No data", ha="center", va="center"); return fig
     df_plot = df.fillna(0).copy()
-    df_plot.index = range(1, len(df_plot) + 1)
     fig, ax = plt.subplots(figsize=(max(5, df_plot.shape[1] * 0.75 + 2.5),
                                     max(4, df_plot.shape[0] * 0.4 + 2)))
     sns.heatmap(df_plot, ax=ax, cmap=cmap, vmin=vmin, vmax=vmax,
+                yticklabels=True, xticklabels=True,
                 linewidths=0.3, cbar_kws={"shrink": 0.8})
     ax.set_title(title); fig.tight_layout(); return fig
 
@@ -1270,7 +1386,7 @@ def plot_donut_chart(series, title, threshold=0.03):
     if other_items:
         import textwrap
         wrapped_text = textwrap.fill("Other includes: " + ", ".join(other_items), width=70)
-        plt.figtext(0.5, 0.02, wrapped_text, ha="center", fontsize=8, color="gray")
+        fig.text(0.5, 0.02, wrapped_text, ha="center", fontsize=8, color="gray")
         fig.subplots_adjust(bottom=0.15)
         
     ax.set_title(title); fig.tight_layout(); return fig
@@ -1306,7 +1422,7 @@ def plot_pie_chart(series, title, threshold=0.03):
     if other_items:
         import textwrap
         wrapped_text = textwrap.fill("Other includes: " + ", ".join(other_items), width=70)
-        plt.figtext(0.5, 0.02, wrapped_text, ha="center", fontsize=8, color="gray")
+        fig.text(0.5, 0.02, wrapped_text, ha="center", fontsize=8, color="gray")
         fig.subplots_adjust(bottom=0.15)
         
     ax.set_title(title); fig.tight_layout(); return fig
@@ -1344,7 +1460,8 @@ def get_excel_sheet_names(path):
     ext = str(path).lower().split(".")[-1]
     if ext in ("xls", "xlsx"):
         try:
-            xl = pd.ExcelFile(path, engine="openpyxl")
+            engine = "openpyxl" if ext == "xlsx" else None
+            xl = pd.ExcelFile(path, engine=engine)
             return xl.sheet_names
         except Exception:
             return []
@@ -1355,15 +1472,16 @@ def load_file_any_format(path, skip_rows=0, sheet_name=0):
     """Read CSV, XLS or XLSX into a raw DataFrame (dtype=str)."""
     ext = str(path).lower().split(".")[-1]
     if ext in ("xls", "xlsx"):
+        engine = "openpyxl" if ext == "xlsx" else None
         return pd.read_excel(
             path, dtype=str, skiprows=skip_rows,
-            sheet_name=sheet_name, engine="openpyxl"
+            sheet_name=sheet_name, engine=engine
         )
     return pd.read_csv(path, dtype=str, skiprows=skip_rows)
 
 
 def load_and_deduplicate_data_v2(file_infos, idx_col=None, num_idx=0,
-                                  skip_rows=0, sheet_name=0):
+                                  skip_rows=0, sheet_name=0, preserve_nan=False):
     """
     Like load_and_deduplicate_data but also handles XLS/XLSX and supports
     sheet_name (name string or 0-based index).
@@ -1399,7 +1517,9 @@ def load_and_deduplicate_data_v2(file_infos, idx_col=None, num_idx=0,
     combined = pd.concat(dfs, axis=0, ignore_index=True)
     combined.columns = deduplicate_columns(list(combined.columns))
     for col in combined.columns[1:]:
-        combined[col] = pd.to_numeric(combined[col], errors="coerce").fillna(0)
+        combined[col] = pd.to_numeric(combined[col], errors="coerce")
+        if not preserve_nan:
+            combined[col] = combined[col].fillna(0)
     return combined
 
 
@@ -1457,18 +1577,12 @@ def statistical_analysis_v2(df_meta, df_p, df_cohort, var, alpha=0.05,
     import statsmodels.formula.api as smf
     import statsmodels.api as sm
 
-    if df_meta.empty or df_cohort.empty:
+    if df_meta.empty or ((df_p is None or df_p.empty) and (df_cohort is None or df_cohort.empty)):
         return pd.DataFrame(), pd.DataFrame()
 
-    dc = df_cohort.reset_index()
-    merged = df_meta.merge(dc, on="Sample Name")
-    cohort_cols = list(df_cohort.columns)
-    df_long = merged.melt(
-        id_vars=["Sample Name", var],
-        value_vars=cohort_cols,
-        var_name="Cohort",
-        value_name="Abundance",
-    )
+    df_long = _aggregate_bin_replicates_log2(df_meta, df_p, df_cohort, var)
+    if df_long.empty:
+        return pd.DataFrame(), pd.DataFrame()
 
     levels = df_long[var].dropna().unique()
     anova_rows = []
@@ -1557,11 +1671,12 @@ def plot_pca_2d_replicates(df_p, df_exps):
         ax.text(0.5, 0.5, "Need ≥2 experiments for PCA", ha="center", va="center")
         return fig
 
-    X = df_p[exp_cols].T.values  # n_experiments × n_lipids
+    df_vals = df_p.drop(columns=["Sample Name"], errors="ignore")
+    X = _normalize_and_log2_matrix(df_vals).T  # n_experiments × n_lipids
     mut_map = dict(zip(df_exps["Exp"], df_exps["Mutation"]))
     mutations_per_exp = [mut_map.get(e, e) for e in exp_cols]
 
-    n_components = min(2, X.shape[0], X.shape[1])
+    n_components = min(3, X.shape[0], X.shape[1])
     if n_components < 2:
         ax.text(0.5, 0.5, "Not enough data for 2-component PCA",
                 ha="center", va="center")
@@ -1570,7 +1685,7 @@ def plot_pca_2d_replicates(df_p, df_exps):
     try:
         scaler = StandardScaler()
         X_scaled = scaler.fit_transform(X)
-        pca = PCA(n_components=2)
+        pca = PCA(n_components=n_components)
         scores = pca.fit_transform(X_scaled)
     except Exception as e:
         ax.text(0.5, 0.5, f"PCA error: {e}", ha="center", va="center", fontsize=8)
@@ -1586,6 +1701,10 @@ def plot_pca_2d_replicates(df_p, df_exps):
     ax.axhline(0, color="grey", lw=0.5, ls="--")
     ax.axvline(0, color="grey", lw=0.5, ls="--")
 
+    # 2D 95% confidence ellipse radius: sqrt(chi2.ppf(0.95, df=2)) ~= 2.4477
+    n_std_95_2d = float(np.sqrt(stats.chi2.ppf(0.95, df=2)))
+
+    orig_exp_names = df_exps["Exp"].tolist()
     for mut in unique_muts:
         idx = [i for i, m in enumerate(mutations_per_exp) if m == mut]
         xs = scores[idx, 0]
@@ -1594,11 +1713,13 @@ def plot_pca_2d_replicates(df_p, df_exps):
         ax.scatter(xs, ys, color=col, s=80, label=mut,
                    edgecolors="white", linewidths=0.8, zorder=3)
         for k, (xi, yi) in enumerate(zip(xs, ys)):
-            ax.annotate(exp_cols[idx[k]], (xi, yi),
+            # Use original experiment name if length matches, else fallback to column name
+            lbl = orig_exp_names[idx[k]] if len(orig_exp_names) == len(exp_cols) else exp_cols[idx[k]]
+            ax.annotate(lbl, (xi, yi),
                         fontsize=6, xytext=(4, 2), textcoords="offset points",
                         color="grey")
         if len(xs) >= 2:
-            confidence_ellipse(xs, ys, ax, n_std=1.96,
+            confidence_ellipse(xs, ys, ax, n_std=n_std_95_2d,
                                edgecolor=col, linewidth=1.5, linestyle="--")
 
     ax.legend(fontsize=8, bbox_to_anchor=(1.01, 1), loc="upper left")
@@ -1761,8 +1882,8 @@ def plot_cl_gaussian_fit(long_df):
     x_fine = np.linspace(bins[0], bins[-1], 300)
 
     for i, cohort in enumerate(cohorts):
-        sub = long_df[long_df["Mutation"] == cohort]
-        if sub["Abundance"].sum() == 0:
+        sub = long_df[long_df["Mutation"] == cohort].dropna(subset=["Abundance"])
+        if sub.empty or sub["Abundance"].sum() == 0:
             continue
         cl_vals = sub["Acyl Chain Length"].astype(int).values
         weights = sub["Abundance"].values
@@ -1885,7 +2006,8 @@ def plot_odd_chain_kde(df_meta, df_p):
 def pointwise_stat_test(df_meta, df_p, var, control_mtn, alpha=0.05,
                         correction="holm_sidak"):
     """
-    For each unique level of `var`, run Welch t-test vs control and correct.
+    For each unique level of `var`, sum normalized replicate abundances within the
+    bin, log2-transform, run Welch t-test across replicates vs control, and correct.
 
     Returns
     -------
@@ -1894,13 +2016,9 @@ def pointwise_stat_test(df_meta, df_p, var, control_mtn, alpha=0.05,
     if df_meta.empty or df_p.empty or not control_mtn:
         return pd.DataFrame()
 
-    df = df_meta[["Sample Name", var]].merge(df_p, on="Sample Name")
-    exp_cols = [c for c in df_p.columns if c != "Sample Name"]
-    df_long = df.melt(
-        id_vars=["Sample Name", var],
-        value_vars=exp_cols,
-        var_name="Cohort", value_name="Abundance"
-    )
+    df_long = _aggregate_bin_replicates_log2(df_meta, df_p, None, var)
+    if df_long.empty:
+        return pd.DataFrame()
 
     non_ctrl = [c for c in df_long["Cohort"].unique() if c != control_mtn]
     levels   = sorted(df_long[var].dropna().unique())
@@ -2021,11 +2139,12 @@ def summarise_top_changes(df_meta, df_p, df_cohort, control_mtn, top_n=20):
     lfc.index.name = "Sample Name"
     lfc = lfc.reset_index()
 
-    # Global: highest mean |log2FC| with consistent sign
+    # Global: highest mean |log2FC| with consistent sign across all non-control cohorts
     lfc["mean_abs_lfc"] = lfc[non_ctrl_cols].abs().mean(axis=1)
     signs = np.sign(lfc[non_ctrl_cols].fillna(0))
     lfc["sign_consistency"] = signs.sum(axis=1).abs() / len(non_ctrl_cols)
-    global_df = lfc.nlargest(top_n, "mean_abs_lfc")[
+    consistent = lfc[lfc["sign_consistency"] == 1.0]
+    global_df = consistent.nlargest(top_n, "mean_abs_lfc")[
         ["Sample Name", "mean_abs_lfc", "sign_consistency"] + non_ctrl_cols
     ].round(4).reset_index(drop=True)
 
@@ -2034,7 +2153,10 @@ def summarise_top_changes(df_meta, df_p, df_cohort, control_mtn, top_n=20):
     lfc_vals = lfc.set_index("Sample Name")[non_ctrl_cols]
     for mut in non_ctrl_cols:
         others = [c for c in non_ctrl_cols if c != mut]
-        other_mean = lfc_vals[others].abs().mean(axis=1) if others else pd.Series(0, index=lfc_vals.index)
+        other_mean = (
+            lfc_vals[others].abs().mean(axis=1).fillna(0)
+            if others else pd.Series(0, index=lfc_vals.index)
+        )
         specificity = lfc_vals[mut].abs() / (other_mean + 1e-6)
         top_idx = specificity.nlargest(top_n).index
         for lipid in top_idx:

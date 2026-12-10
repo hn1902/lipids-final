@@ -188,17 +188,38 @@ def summarize_headgroup(h_data):
     return sentences, None
 
 
-def build_llm_context(df_meta, df_cohort, comparison_cohorts, df_pca=None, variance=None, comparison_basis=None, df_stats=None, df_pw_stats=None, c_data=None, u_data=None, h_data=None, l_data=None, odd_chain=None, available_images=None):
+def build_llm_context(df_meta, df_cohort, comparison_cohorts, df_pca=None, variance=None, comparison_basis=None, df_stats=None, df_pw_stats=None, c_data=None, u_data=None, h_data=None, l_data=None, odd_chain=None, available_images=None, df_exps=None, df_perbin_stats=None):
     """
     Builds the structured dictionary payload for the LLM report generation.
     """
     generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     
     # 1. Overview
-    total_samples = len(df_meta) if not df_meta.empty else 0
-    replicates = df_meta["Cohort"].value_counts().to_dict() if "Cohort" in df_meta.columns else {}
+    total_lipids = len(df_meta) if df_meta is not None and not df_meta.empty else 0
+    if df_exps is not None and not df_exps.empty:
+        total_samples = len(df_exps)
+        if "Mutation" in df_exps.columns:
+            replicates = df_exps["Mutation"].value_counts().to_dict()
+        elif "Cohort" in df_exps.columns:
+            replicates = df_exps["Cohort"].value_counts().to_dict()
+        else:
+            replicates = {}
+    elif df_meta is not None and not df_meta.empty and "Cohort" in df_meta.columns:
+        total_samples = len(df_meta)
+        replicates = df_meta["Cohort"].value_counts().to_dict()
+    else:
+        total_samples = 0
+        replicates = {}
     
-    has_stats = df_stats is not None and not df_stats.empty and df_pw_stats is not None and not df_pw_stats.empty
+    stats_source = (
+        df_perbin_stats
+        if df_perbin_stats is not None and not df_perbin_stats.empty
+        else df_pw_stats
+    )
+    has_stats = (
+        (df_stats is not None and not df_stats.empty)
+        or (stats_source is not None and not stats_source.empty)
+    )
     report_level = "statistical" if has_stats else "descriptive"
     
     overview = {
@@ -208,6 +229,7 @@ def build_llm_context(df_meta, df_cohort, comparison_cohorts, df_pca=None, varia
         "comparison_cohorts": comparison_cohorts,
         "comparison_basis": comparison_basis,
         "total_samples": total_samples,
+        "total_lipid_species": total_lipids,
         "replicates_per_cohort": replicates
     }
     
@@ -244,27 +266,45 @@ def build_llm_context(df_meta, df_cohort, comparison_cohorts, df_pca=None, varia
     sig_shifts = []
     if has_stats:
         try:
-            p_cols = [c for c in df_pw_stats.columns if "p-value" in c.lower() or "pval" in c.lower()]
-            fdr_cols = [c for c in df_pw_stats.columns if "fdr" in c.lower() or "q-val" in c.lower()]
-            
             p05_count = 0
             fdr_count = 0
-            
-            if p_cols:
-                mask = (df_pw_stats[p_cols] < 0.05).any(axis=1)
+            if stats_source is not None and not stats_source.empty:
+                p_cols = [c for c in stats_source.columns if any(k in c.lower() for k in ("p-value", "pval", "p_value"))]
+                fdr_cols = [c for c in stats_source.columns if any(k in c.lower() for k in ("p_adj", "padj", "fdr", "q-val", "qval"))]
+                feat_cols = [c for c in stats_source.columns if c not in p_cols + fdr_cols + ["t-stat", "reject", "Cohort", "Group1", "Group2"]]
+
+                if p_cols:
+                    mask = (stats_source[p_cols] < 0.05).any(axis=1)
+                    p05_count = int(mask.sum())
+
+                    sig_rows = stats_source[mask].head(5)
+                    for idx, row in sig_rows.iterrows():
+                        feat_label = str(row[feat_cols[0]]) if feat_cols else str(idx)
+                        if "Cohort" in row.index and pd.notna(row["Cohort"]):
+                            feat_label = f"{feat_label} ({row['Cohort']})"
+                        elif "Group1" in row.index and "Group2" in row.index:
+                            feat_label = f"{feat_label} ({row['Group1']} vs {row['Group2']})"
+                        p_val = row[p_cols[0]]
+                        entry = {
+                            "feature": feat_label,
+                            "p_value": round(float(p_val), 4) if pd.notna(p_val) else "Unknown",
+                        }
+                        if fdr_cols and pd.notna(row[fdr_cols[0]]):
+                            entry["p_adj"] = round(float(row[fdr_cols[0]]), 4)
+                        sig_shifts.append(entry)
+
+                if fdr_cols:
+                    mask_fdr = (stats_source[fdr_cols] < 0.05).any(axis=1)
+                    fdr_count = int(mask_fdr.sum())
+            elif df_stats is not None and not df_stats.empty and "PR(>F)" in df_stats.columns:
+                mask = df_stats["PR(>F)"] < 0.05
                 p05_count = int(mask.sum())
-                
-                sig_rows = df_pw_stats[mask].head(3)
-                for idx, row in sig_rows.iterrows():
+                for _, row in df_stats[mask].head(5).iterrows():
                     sig_shifts.append({
-                        "feature": str(idx),
-                        "p_value": round(row[p_cols[0]], 4) if pd.notna(row[p_cols[0]]) else "Unknown"
+                        "feature": str(row.get("level", "Unknown")),
+                        "p_value": round(float(row["PR(>F)"]), 4) if pd.notna(row["PR(>F)"]) else "Unknown",
                     })
-                    
-            if fdr_cols:
-                mask_fdr = (df_pw_stats[fdr_cols] < 0.05).any(axis=1)
-                fdr_count = int(mask_fdr.sum())
-                
+
             stat_conf = {
                 "total_significant_findings_p05": p05_count,
                 "total_surviving_fdr": fdr_count

@@ -75,6 +75,7 @@ class PreprocessReport:
     duplicates_collapsed: int = 0
     column_confidence: Dict[str, float] = field(default_factory=dict)
     inferred_cohorts: Dict[str, str] = field(default_factory=dict)
+    missing_summary: List[dict] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
     def add_warning(self, msg: str):
@@ -104,7 +105,7 @@ class PreprocessReport:
             lines.append(f"Duplicate columns dropped: "
                          f"{len(self.dropped_duplicate_columns)}")
         if self.failed_numeric_coercions:
-            lines.append(f"Cells failed numeric coercion (set to 0): "
+            lines.append(f"Non-numeric cells coerced to missing: "
                          f"{self.failed_numeric_coercions}")
         if self.failed_lipid_parses:
             lines.append(f"Lipid names that could not be parsed: "
@@ -144,11 +145,11 @@ def detect_lipid_id_column(
             return hint
         # Case-insensitive fallback
         for col in df.columns:
-            if col.lower().strip() == hint.lower().strip():
+            if str(col).lower().strip() == hint.lower().strip():
                 return col
 
     # 2. Scan known hint strings
-    lowered = {c: c.lower().strip() for c in df.columns}
+    lowered = {c: str(c).lower().strip() for c in df.columns}
     for hint_str in LIPID_ID_HINTS:
         for col, low in lowered.items():
             if hint_str in low:
@@ -180,7 +181,7 @@ def detect_abundance_columns(
         if col == lipid_col:
             continue
 
-        col_lower = col.lower().strip()
+        col_lower = str(col).lower().strip()
         
         # Blacklist check (case-insensitive)
         if col_lower in METADATA_BLACKLIST:
@@ -229,9 +230,11 @@ def validate_abundance_df(
     df: pd.DataFrame,
     abundance_cols: List[str],
     report: Optional[PreprocessReport] = None,
+    preserve_nan: bool = False,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """
-    Coerce abundance columns to numeric, drop invalid columns, return cleaned df.
+    Coerce abundance columns to numeric, record missing/zero stats, drop invalid
+    columns, and return cleaned df.
 
     Returns (df_clean, kept_cols).
     """
@@ -247,10 +250,24 @@ def validate_abundance_df(
         n_failed = int(original.notna().sum() - df[col].notna().sum())
         report.failed_numeric_coercions += n_failed
 
-        df[col] = df[col].fillna(0)
+        n_rows = len(df)
+        n_nan = int(df[col].isna().sum())
+        n_zero = int((df[col] == 0).sum())
+        if n_nan > 0 or n_zero > 0:
+            report.missing_summary.append({
+                "Column": col,
+                "Missing (NaN)": n_nan,
+                "% Missing": round((n_nan / n_rows) * 100, 1) if n_rows > 0 else 0.0,
+                "Zero (0)": n_zero,
+                "% Zero": round((n_zero / n_rows) * 100, 1) if n_rows > 0 else 0.0,
+                "Total Rows": n_rows,
+            })
 
-        # Drop all-zero columns
-        if (df[col] == 0).all():
+        if not preserve_nan:
+            df[col] = df[col].fillna(0)
+
+        # Drop all-zero / all-empty columns
+        if (df[col].fillna(0) == 0).all():
             report.dropped_allzero_columns.append(col)
             continue
 
@@ -284,8 +301,8 @@ _RE_TIER1_CER = re.compile(
 
 _RE_TIER1_STD = re.compile(
     r"^(?P<hg>[A-Za-z]+)"                      # base class: LPC, PC, PE, SM …
-    r"(?:\s+(?P<mod>[OP])(?=-|\s|\d))?"         # optional space + O or P followed by dash/space/digit
-    r"\s*-?\s*"                                  # optional separator
+    r"(?:\s+(?P<mod>[OP])(?=-|\s|\d)|\(\s*(?P<mod_p>[OP])-)?"  # optional O/P ether/plasmalogen modifier
+    r"\s*[\(-]?\s*[dte]?"                        # optional separator / sphingoid prefix
     r"(?P<cl>\d+):(?P<us>\d+)",                 # chain:unsaturation
 )
 
@@ -297,6 +314,21 @@ _RE_TIER2_LOOSE = re.compile(
 _RE_TIER3_HG_ONLY = re.compile(
     r"^(?P<hg>[A-Za-z][A-Za-z0-9_]*)",
 )
+
+_RE_CHAIN_GROUP = re.compile(
+    r"(?P<chains>\d+:\d+(?:;[A-Za-z0-9]+)?(?:\s*[/_,]\s*(?:[A-Za-z]+-?)?\d+:\d+(?:;[A-Za-z0-9]+)?)*)"
+)
+
+
+def _sum_chain_group(name: str, start_idx: int) -> Tuple[int, int]:
+    """Sum all acyl chain lengths and unsaturations in a chain specification starting at start_idx."""
+    cm = _RE_CHAIN_GROUP.match(name, pos=start_idx)
+    if not cm:
+        return 0, 0
+    pairs = re.findall(r"(\d+):(\d+)", cm.group("chains"))
+    if not pairs:
+        return 0, 0
+    return sum(int(c) for c, _ in pairs), sum(int(u) for _, u in pairs)
 
 
 def _normalise_head_group(hg: str) -> str:
@@ -332,24 +364,21 @@ def parse_lipid_name(name: str) -> dict:
     m = _RE_TIER1_CER.match(name)
     if m:
         hg = m.group("hg")
-        cl = int(m.group("cl"))
-        us = int(m.group("us"))
+        cl, us = _sum_chain_group(name, m.start("cl"))
     else:
-        # Tier 1b: Standard lipid  (PC 34:1, PE O-36:2, SM 42:2;O)
+        # Tier 1b: Standard lipid  (PC 34:1, PE O-36:2, SM 42:2;O, PC 16:0_18:1)
         m = _RE_TIER1_STD.match(name)
         if m:
             base = m.group("hg")
-            mod  = m.group("mod")            # "O", "P", or None
+            mod  = m.group("mod") or m.group("mod_p")  # "O", "P", or None
             hg   = f"{base} {mod}" if mod else base   # "LPC O", "PE P", or "LPC"
-            cl   = int(m.group("cl"))
-            us   = int(m.group("us"))
+            cl, us = _sum_chain_group(name, m.start("cl"))
         else:
             # Tier 2: Loose — head-group anywhere + chain:unsat anywhere
             m = _RE_TIER2_LOOSE.match(name)
             if m:
                 hg = m.group("hg")
-                cl = int(m.group("cl"))
-                us = int(m.group("us"))
+                cl, us = _sum_chain_group(name, m.start("cl"))
             else:
                 # Tier 3: Head-group only (no chain info)
                 m = _RE_TIER3_HG_ONLY.match(name)
@@ -687,14 +716,13 @@ def aggregate_by_hierarchy(
         mutations = df_exps["Mutation"].unique().tolist()
         agg = {}
         for mtn in mutations:
-            cols = [c for c in df_p.columns if c == mtn]
-            if not cols:
+            sub = df_p.loc[:, df_p.columns == mtn]
+            if sub.empty:
                 continue
-            sub = df_p[cols]
             if method == "median":
                 agg[mtn] = sub.median(axis=1)
             elif method == "sum":
-                agg[mtn] = sub.sum(axis=1)
+                agg[mtn] = sub.sum(axis=1, min_count=1)
             else:
                 agg[mtn] = sub.mean(axis=1)
 
@@ -736,6 +764,123 @@ def aggregate_by_hierarchy(
     return df_agg
 
 
+def compute_missing_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Summarize missing (NaN) and zero (0) counts per sample column."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    num_cols = [c for c in df.columns if c != "Sample Name"]
+    n_rows = len(df)
+    rows = []
+    for col in num_cols:
+        s = pd.to_numeric(df[col], errors="coerce")
+        n_nan = int(s.isna().sum())
+        n_zero = int((s == 0).sum())
+        if n_nan > 0 or n_zero > 0:
+            rows.append({
+                "Column": col,
+                "Missing (NaN)": n_nan,
+                "% Missing": round((n_nan / n_rows) * 100, 1) if n_rows > 0 else 0.0,
+                "Zero (0)": n_zero,
+                "% Zero": round((n_zero / n_rows) * 100, 1) if n_rows > 0 else 0.0,
+                "Total Rows": n_rows,
+            })
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values(
+        ["Missing (NaN)", "Zero (0)"], ascending=False
+    ).reset_index(drop=True)
+
+
+def handle_missing_values(
+    df_raw: pd.DataFrame,
+    df_exps: Optional[pd.DataFrame] = None,
+    mode: str = "smart_b",
+    treat_zero_as_missing: bool = False,
+    max_missing_frac: float = 0.50,
+) -> Tuple[pd.DataFrame, dict]:
+    """
+    Handle missing (NaN) and optionally zero (0) values in df_raw.
+
+    Modes:
+      - 'smart_b'     : Group-aware filter (keep lipids present in >= (1 - max_missing_frac)
+                        of samples in at least one cohort) + Half-Minimum imputation.
+      - 'option_a'    : Keep missing values as NaN so cohort averages & stats ignore them.
+      - 'legacy_zero' : Replace missing values with 0.
+
+    Returns (df_processed, summary_dict).
+    """
+    if df_raw is None or df_raw.empty:
+        return df_raw, {"dropped_rows": 0, "imputed_cells": 0, "fill_value": 0.0}
+
+    df = df_raw.copy()
+    num_cols = [c for c in df.columns if c != "Sample Name"]
+    if not num_cols:
+        return df, {"dropped_rows": 0, "imputed_cells": 0, "fill_value": 0.0}
+
+    for c in num_cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    if treat_zero_as_missing:
+        df[num_cols] = df[num_cols].replace(0, np.nan)
+
+    n_missing_before = int(df[num_cols].isna().sum().sum())
+
+    if mode == "legacy_zero":
+        df[num_cols] = df[num_cols].fillna(0.0)
+        return df, {
+            "dropped_rows": 0,
+            "imputed_cells": n_missing_before,
+            "fill_value": 0.0,
+        }
+
+    if mode == "option_a":
+        return df, {
+            "dropped_rows": 0,
+            "imputed_cells": 0,
+            "remaining_nan": n_missing_before,
+            "fill_value": None,
+        }
+
+    # --- Smart Option B: group-aware prevalence filter + half-minimum fill ---
+    min_present_frac = 1.0 - max_missing_frac
+    dropped_rows = 0
+
+    cohort_groups: Dict[str, List[str]] = {}
+    if df_exps is not None and not df_exps.empty and "Exp" in df_exps.columns and "Mutation" in df_exps.columns:
+        for _, row in df_exps.iterrows():
+            exp_name = row["Exp"]
+            mut_name = row["Mutation"]
+            if exp_name in num_cols:
+                cohort_groups.setdefault(str(mut_name), []).append(exp_name)
+
+    if cohort_groups:
+        keep_mask = pd.Series(False, index=df.index)
+        for cols_in_cohort in cohort_groups.values():
+            present_frac = df[cols_in_cohort].notna().mean(axis=1)
+            keep_mask = keep_mask | (present_frac >= min_present_frac)
+    else:
+        keep_mask = df[num_cols].notna().mean(axis=1) >= min_present_frac
+
+    if keep_mask.any():
+        dropped_rows = int((~keep_mask).sum())
+        df = df.loc[keep_mask].copy()
+
+    # Half-minimum positive value across the dataset
+    vals = df[num_cols].values.astype(float)
+    pos_vals = vals[np.isfinite(vals) & (vals > 0)]
+    min_pos = float(pos_vals.min()) if pos_vals.size > 0 else 1.0
+    fill_val = 0.5 * min_pos
+
+    imputed_cells = int(df[num_cols].isna().sum().sum())
+    df[num_cols] = df[num_cols].fillna(fill_val)
+
+    return df, {
+        "dropped_rows": dropped_rows,
+        "imputed_cells": imputed_cells,
+        "fill_value": fill_val,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Central preprocessing function
 # ---------------------------------------------------------------------------
@@ -747,6 +892,7 @@ def preprocess_raw_metabolomics_export(
     idx_col: Optional[str] = None,
     num_idx: int = 0,
     skip_rows: int = 0,
+    preserve_nan: bool = False,
 ) -> Tuple[pd.DataFrame, PreprocessReport]:
     """
     Load raw CSV/XLS/XLSX exports, auto-detect columns, strip metadata,
@@ -819,7 +965,9 @@ def preprocess_raw_metabolomics_export(
 
     # Validate and coerce abundance columns
     abundance_cols = [c for c in combined.columns if c != "Sample Name"]
-    combined, kept_cols = validate_abundance_df(combined, abundance_cols, report)
+    combined, kept_cols = validate_abundance_df(
+        combined, abundance_cols, report, preserve_nan=preserve_nan
+    )
 
     # Final output: Sample Name + validated abundance columns only
     result = combined[["Sample Name"] + kept_cols].copy()
@@ -827,7 +975,10 @@ def preprocess_raw_metabolomics_export(
     # --- Consolidate duplicate lipid species (sum abundances) ---
     n_before = len(result)
     num_cols = [c for c in result.columns if c != "Sample Name"]
-    result = result.groupby("Sample Name", as_index=False)[num_cols].sum()
+    if preserve_nan:
+        result = result.groupby("Sample Name", as_index=False)[num_cols].sum(min_count=1)
+    else:
+        result = result.groupby("Sample Name", as_index=False)[num_cols].sum()
     n_collapsed = n_before - len(result)
     if n_collapsed > 0:
         report.duplicates_collapsed = n_collapsed

@@ -179,7 +179,7 @@ def test_parse_lipid_name_standard():
 def test_parse_lipid_name_ceramide():
     r = parse_lipid_name("Cer(d18:1/24:0)")
     assert r["head_group"] == "Cer"
-    assert r["chain_length"] == 18
+    assert r["chain_length"] == 42
     assert r["unsaturation"] == 1
 
 
@@ -228,7 +228,7 @@ def test_parse_lipid_name_ahexcer():
 def test_parse_lipid_name_hexcer():
     r = parse_lipid_name("HexCer d18:1/22:0")
     assert "Cer" in r["head_group"] or "Hex" in r["head_group"]
-    assert r["chain_length"] == 18
+    assert r["chain_length"] == 40
     assert r["unsaturation"] == 1
 
 
