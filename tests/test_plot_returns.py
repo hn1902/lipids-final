@@ -127,16 +127,43 @@ def load_dataset_and_run_analysis(file_path, sheet_name=0):
         "lc_res": lc_res
     }
 
-# We run Tier 1 on example_data.csv and Tier 2 on Total_20260405.xlsx
-@pytest.mark.parametrize("file_path,sheet_name", [
-    ("example_data.csv", 0),
-    ("Total_20260405.xlsx", "negative-All samples")
+def _build_synthetic_xlsx(tmp_path):
+    """Create a synthetic multi-cohort Excel workbook for plot regression tests."""
+    df = pd.DataFrame({
+        "Sample Name": [
+            "PC 34:1", "PC 36:2", "PC 35:1",
+            "PE 38:4", "PE 36:1",
+            "TG 52:3", "TG 54:4",
+            "SM d18:1/16:0", "Cer d18:1/24:1",
+            "PI 38:4", "PS 36:1",
+        ],
+        "WT_R1":   [100.0, 80.0, 12.0, 60.0, 45.0, 90.0, 75.0, 30.0, 15.0, 40.0, 22.0],
+        "WT_R2":   [105.0, 82.0, 11.5, 58.0, 46.0, 88.0, 78.0, 32.0, 14.0, 42.0, 21.0],
+        "WT_R3":   [98.0,  79.0, 12.4, 62.0, 44.0, 92.0, 72.0, 29.0, 16.0, 39.0, 23.0],
+        "KO1_R1":  [140.0, 55.0, 18.0, 80.0, 35.0, 45.0, 40.0, 50.0, 28.0, 55.0, 30.0],
+        "KO1_R2":  [145.0, 58.0, 17.5, 78.0, 36.0, 48.0, 42.0, 52.0, 27.0, 53.0, 31.0],
+        "KO1_R3":  [138.0, 53.0, 18.2, 82.0, 34.0, 44.0, 39.0, 49.0, 29.0, 56.0, 29.0],
+        "KO2_R1":  [70.0, 110.0,  8.0, 40.0, 65.0, 130.0, 115.0, 20.0, 10.0, 25.0, 15.0],
+        "KO2_R2":  [72.0, 108.0,  8.5, 42.0, 63.0, 128.0, 112.0, 21.0, 11.0, 26.0, 16.0],
+        "KO2_R3":  [68.0, 112.0,  7.8, 39.0, 66.0, 132.0, 118.0, 19.0,  9.5, 24.0, 14.5],
+    })
+    xlsx_path = tmp_path / "synthetic_lipids.xlsx"
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="All samples", index=False)
+    return str(xlsx_path)
+
+
+# Run Tier 1 on example_data.csv and Tier 2 on a synthetic multi-cohort Excel workbook
+@pytest.mark.parametrize("source_kind,sheet_name", [
+    ("csv", 0),
+    ("synthetic_xlsx", "All samples"),
 ])
-def test_all_plotting_functions_return_figures(file_path, sheet_name):
-    # Skip Tier 2 if the large file is missing (to be safe, though we know it is there)
-    if not os.path.exists(file_path):
-        pytest.skip(f"File {file_path} not found")
-        
+def test_all_plotting_functions_return_figures(source_kind, sheet_name, tmp_path):
+    if source_kind == "csv":
+        file_path = os.path.join(os.path.dirname(__file__), "..", "example_data.csv")
+    else:
+        file_path = _build_synthetic_xlsx(tmp_path)
+
     data = load_dataset_and_run_analysis(file_path, sheet_name)
     
     # 1. PCA plots

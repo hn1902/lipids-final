@@ -12,11 +12,13 @@ build/
 venv/
 env/
 
-# Logs and temp files
+# Logs, caches, and temp files
 *.log
 *.tmp
 parsing_test*.log
 test_advanced_output.txt
+.pytest_cache/
+app/www/reports/
 
 # OS
 .DS_Store
@@ -24,3 +26,4 @@ Thumbs.db
 
 # Secrets
 .env
+app/.env
