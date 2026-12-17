@@ -26,7 +26,8 @@ An interactive, high-throughput web application built with **Shiny for Python**,
 8. [Installation & Setup](#installation--setup)
 9. [Running the Application](#running-the-application)
 10. [Testing Suite](#testing-suite)
-11. [Developer & AI Context Guide (Architecture & Pitfalls)](#developer--ai-context-guide-architecture--pitfalls)
+11. [Security & Deployment Hardening](#security--deployment-hardening)
+12. [Developer & AI Context Guide (Architecture & Pitfalls)](#developer--ai-context-guide-architecture--pitfalls)
 
 ---
 
@@ -38,7 +39,7 @@ This platform automates the entire end-to-end analytical workflow:
 - **Cleans and standardizes raw exports** by stripping non-lipid contaminants (vitamins, chemical siloxanes, plasticizers) and extracting structural metadata (acyl chain lengths, double-bond unsaturation, head groups).
 - **Infers cohort replicate structures** automatically while allowing interactive manual curation and confirmation.
 - **Performs statistical modeling**, including PCA, ANOVA, post-hoc tests with multiple-testing corrections (FDR, Bonferroni, Holm-Sidak), Gaussian curve fitting, and volcano plots.
-- **Renders publication-ready visualizations** (heatmaps, KDE distributions, dendrograms, 3D PCA, confidence ellipses, box/strip plots) with vector/raster export (PNG, PDF, SVG) and bulk ZIP archiving.
+- **Renders publication-ready, colorblind-safe visualizations** (heatmaps, KDE distributions, dendrograms, 3D PCA, confidence ellipses, box/strip plots) using Okabe-Ito, Viridis/PuBu, and diverging blue-to-orange palettes (zero red/green pairings) with vector/raster export (EPS default, PNG 300/600 DPI, PDF, SVG) and bulk ZIP archiving.
 - **Synthesizes multi-page scientific reports** via OpenAI GPT-4o, converting analytical and statistical results into tailored narratives for researchers, clinicians, or lay audiences.
 
 ---
@@ -50,7 +51,10 @@ This platform automates the entire end-to-end analytical workflow:
 - **Multivariate Profiling**: 2D and 3D PCA projections, scree plots, PC loading bar charts for biomarker discovery, and 95% confidence replicate ellipses.
 - **Quality Control (QC)**: Replicate-level Pearson correlation matrix with block-clustering by cohort, gated by a manual execution trigger to ensure UI responsiveness.
 - **Single-Lipid Resolution**: Dedicated Lipid Explorer featuring combined box-and-strip plots displaying raw replicate abundances grouped by cohort.
-- **Modular Export Engine**: Every figure can be enlarged in a modal dialog or downloaded individually as PNG, PDF, or SVG. Every analytical tab contains a 1-click **Download All (ZIP)** button.
+- **Colorblind-Friendly Visual Design**: All categorical plots use an Okabe-Ito-inspired palette, continuous heatmaps use sequential `PuBu` / `viridis`, and diverging Z-score/correlation/fold-change heatmaps use a Blue–White–Orange (`cb_div_blue_orange`) scale with zero red/green color schemes.
+- **Missing-Data Inspection & Handling**: Dedicated Upload-tab diagnostics table (`Columns with Missing / Zero Data`) paired with configurable handling (`smart_b` Group-Aware Filter + Half-Minimum Imputation, `option_a` Ignore NaN, or `legacy_zero`) and an optional *"Also treat 0 values as missing"* toggle.
+- **Modular Export Engine**: Every figure can be enlarged in a modal dialog or downloaded individually as EPS (default), PNG (300 or 600 DPI), PDF, or SVG. Every analytical tab contains a 1-click **Download All (ZIP)** button backed by an async export lock to avoid race conditions.
+- **Production Security Hardening**: HTTP security headers (`SecurityHeadersMiddleware`), XSS neutralization on Markdown rendering, CSV formula injection protection, validated uploads, per-session AI rate limiting, and opt-in server-side API key usage (`ALLOW_SERVER_API_KEY`).
 - **AI Synthesis**: Direct streaming generation of formal bioinformatics reports via GPT-4o using structured, hallucination-resistant JSON statistical payloads.
 
 ---
@@ -58,24 +62,26 @@ This platform automates the entire end-to-end analytical workflow:
 ## System Architecture & File Organization
 
 ```
-lipds-new-anti/
+lipids-final/
 ├── app/
-│   ├── app.py              # Main Shiny application (UI, server reactives, plot registries, downloads)
-│   ├── analysis.py         # Statistical calculations, aggregations, and publication plot functions
-│   ├── preprocessing.py    # Raw data ingestion, column inference, lipid nomenclature parsing
+│   ├── app.py              # Main Shiny application (UI, server reactives, plot registries, security middleware, downloads)
+│   ├── analysis.py         # Statistical calculations, aggregations, colorblind-safe publication plots
+│   ├── preprocessing.py    # Raw data ingestion, column inference, missing-data detection/imputation, lipid parsing
 │   ├── report_context.py   # Statistical serialization engine for AI report JSON payloads
-│   ├── llm_service.py      # OpenAI AsyncOpenAI client & streaming report generation
-│   ├── www/                # Static assets, CSS stylesheets, client scripts
-│   ├── .env                # Environment variables (e.g., OPENAI_API_KEY)
+│   ├── llm_service.py      # OpenAI AsyncOpenAI client, prompt-injection guards & streaming generation
 │   └── __init__.py
 ├── tests/
 │   ├── test_analysis.py     # Unit and integration tests for analysis.py
 │   ├── test_preprocessing.py# Tests for lipid string parsing and robust ingestion
-│   └── test_plot_returns.py # Tests ensuring all plot functions return valid matplotlib figures
+│   ├── test_plot_returns.py # Tests ensuring all plots return valid matplotlib figures (CSV + synthetic Excel)
+│   └── test_security.py     # Regression tests for headers/HSTS, XSS, CSV formula injection, uploads & LLM guards
+├── .env.example            # Template for optional OPENAI_API_KEY, ALLOW_SERVER_API_KEY, HOST, and PORT
+├── .gitignore              # Ignores virtualenvs, caches, local .env files, and runtime app/www/reports/ outputs
+├── HOW_IT_WORKS.md         # Non-technical, step-by-step walkthrough of every tab and calculation
 ├── example_data.csv        # Minimal working dataset for testing
 ├── example_header.csv      # Minimal custom header mapping file
 ├── requirements.txt        # Python dependency declarations
-├── run.py                  # CLI launcher script for local execution
+├── run.py                  # CLI launcher script reading HOST and PORT env vars (defaults: 127.0.0.1:8000)
 └── README.md               # Complete project documentation
 ```
 
@@ -106,6 +112,10 @@ The application maintains a strict, reactive data contract across modules:
   - 🟢 **Clear replicate naming detected** ($\ge 80\%$ confidence)
   - 🟡 **Ambiguous sample naming** ($40\% - 79\%$ confidence)
   - 🔴 **No clear replicates detected** ($< 40\%$ confidence)
+- **Missing Value Handling & Diagnostics**:
+  - **Missing value strategy** (`missing_mode`): choose **Smart Group-Aware Filter + Half-Minimum Imputation (`smart_b`, default)**, **Ignore Missing (NaN) in Averages & Stats (`option_a`)**, or **Replace with 0 (`legacy_zero`)**.
+  - **Zero-as-Missing Toggle** (`treat_zero_as_missing`, unchecked by default): optionally treats explicit `0` intensities as missing values during imputation/filtering.
+  - **Columns with Missing / Zero Data**: live diagnostic table listing per-column `NaN` and `0` counts right on the Upload tab.
 - **Cohort Confirmation**: Clicking **"Confirm Cohort Mapping"** locks assignments and unblocks all downstream analytical tabs via the reactive signal `_cohort_confirmed`.
 
 ### 2. PCA & Dimensionality Reduction
@@ -152,7 +162,7 @@ The application maintains a strict, reactive data contract across modules:
 - **One-Way ANOVA**: Global hypothesis test per lipid bin (`tbl_anova` + CSV download).
 - **Pairwise Post-Hoc**: Multi-comparison testing with corrected p-values (`tbl_posthoc` + CSV download).
 - **Per-Bin t-Test vs. Control**: Targeted two-sample Welch t-tests against the chosen control cohort (`tbl_pw_stat` + CSV download).
-- **Volcano Plot**: Scatter plot plotting $\log_2(\text{Fold Change})$ vs. $-\log_{10}(p\text{-value})$. Statistically significant up- and down-regulated species are highlighted in red and blue.
+- **Volcano Plot**: Scatter plot plotting $\log_2(\text{Fold Change})$ vs. $-\log_{10}(\text{adjusted } p\text{-value})$. Statistically significant bins are highlighted in their cohort color from the colorblind-safe Okabe-Ito palette (`#0072B2`, `#E69F00`, etc.), non-significant points in neutral grey (`#cccccc`), and the significance threshold line in purple (`#6A3D9A`).
 
 ### 8. Lipid Explorer
 - **Individual Lipid Lookup**: Searchable dropdown allowing instant selection of any lipid in the dataset.
@@ -182,14 +192,14 @@ The application maintains a strict, reactive data contract across modules:
 
 ### Per-Plot Toolbar
 Every figure card includes a standardized bottom toolbar:
-- **🔍 Enlarge**: Opens the plot in a high-resolution modal dialog.
-- **⬇ Download**: Instant export in **PNG**, **PDF**, or **SVG** format.
+- **🔍 Enlarge**: Opens the plot in a high-resolution modal dialog with interactive zoom scaling (`100%`–`800%`).
+- **⬇ Download**: Instant export in **EPS (default)**, **PNG (300 DPI)**, **PNG (600 DPI)**, **PDF**, or **SVG** format.
 
 ### Bulk Export Engine
-Each analytical tab includes a **"Download All (ZIP)"** button at the top right:
-- Gathers all figures on the active tab.
-- Renders them at 300 DPI.
-- Compresses them into a single archive (e.g., `lipidomics_pca_plots.zip`, `lipidomics_cl_plots.zip`).
+Each analytical tab includes a format selector (`EPS` default, `PNG 300/600 DPI`, `PDF`, `SVG`) and a **"Download All (ZIP)"** button at the top right:
+- Gathers all available figures on the active tab sequentially under an async export lock (`_plot_export_lock`) so concurrent downloads never interleave or corrupt Matplotlib buffers.
+- Skips gated or uncomputed plots with explanatory notes in `SKIPPED_PLOTS.txt`.
+- Compresses all outputs into a single archive (e.g., `lipidomics_pca_plots.zip`, `lipidomics_cl_plots.zip`).
 
 ---
 
@@ -255,11 +265,22 @@ pip install -r requirements.txt
 ```
 
 ### 4. Configure Environment Variables (Optional)
-If using the AI Report feature, you can provide your OpenAI API key via an `.env` file in the root or `app/` directory:
+Copy [`.env.example`](.env.example) to `.env` (or `app/.env`) for local configuration. Never commit `.env` files to Git.
+
 ```env
+# Optional local OpenAI key for AI Report generation
 OPENAI_API_KEY=sk-proj-your-openai-api-key-here
+
+# Opt-in flag to allow using the server's OPENAI_API_KEY fallback.
+# Keep false on public deployments so visitors enter their own key in the UI.
+ALLOW_SERVER_API_KEY=false
+
+# Server bind host and port for run.py
+HOST=127.0.0.1
+PORT=8000
 ```
-*(Alternatively, enter your key directly into the application's AI Report sidebar at runtime).*
+
+> **Note:** On a private local instance, set `ALLOW_SERVER_API_KEY=true` if you want the app to fall back to `OPENAI_API_KEY` from `.env` automatically. When deploying publicly, leave `ALLOW_SERVER_API_KEY=false` and omit `OPENAI_API_KEY` so users supply their own key in the sidebar.
 
 ---
 
@@ -267,26 +288,26 @@ OPENAI_API_KEY=sk-proj-your-openai-api-key-here
 
 Launch the application using either of the following methods:
 
-**Method 1: Via the launcher script**
+**Method 1: Via the launcher script** (`HOST` defaults to `127.0.0.1`, `PORT` defaults to `8000`)
 ```bash
 python run.py
 ```
 
 **Method 2: Directly via Shiny CLI**
 ```bash
-python -m shiny run app/app.py --port 8081 --reload
+python -m shiny run app/app.py --port 8000
 ```
 
 Open your browser and navigate to:
 ```
-http://127.0.0.1:8081
+http://127.0.0.1:8000
 ```
 
 ---
 
 ## Testing Suite
 
-The repository includes a comprehensive `pytest` test suite:
+The repository includes a `pytest` test suite covering data math, robust ingestion, figure generation (CSV + synthetic Excel workbook), and security controls:
 
 ```bash
 # Run all tests
@@ -300,7 +321,20 @@ python -m pytest tests/test_preprocessing.py -v
 
 # Test plot return types (ensures all plots return valid Matplotlib Figures)
 python -m pytest tests/test_plot_returns.py -v
+
+# Test security headers/HSTS, Markdown XSS sanitization, CSV formula guards, upload limits & LLM guards
+python -m pytest tests/test_security.py -v
 ```
+
+---
+
+## Security & Deployment Hardening
+
+- **HTTP Security Headers (`SecurityHeadersMiddleware`)**: Wraps `app.starlette_app` to inject `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Content-Security-Policy` (`frame-ancestors 'none'`, `object-src 'none'`), and `Strict-Transport-Security` when served behind HTTPS / `X-Forwarded-Proto: https`.
+- **XSS & CSV Formula Protection**: `_sanitize_markdown_html()` escapes raw HTML tags and blocks `javascript:` / `vbscript:` / `data:` links before rendering LLM reports in `ui.markdown()`. `_sanitize_csv_df()` prefixes string cells, column headers, and indices starting with `=`, `+`, `-`, `@`, `\t`, or `\r` (preserving plain numeric strings such as `-2.5`) across CSV downloads to prevent spreadsheet formula injection (CWE-1236).
+- **Upload & Parameter Validation**: `_validate_uploaded_files()` enforces allowed extensions (`.csv`, `.tsv`, `.txt`, `.xlsx`, `.xls` for datasets; `.csv`, `.tsv`, `.txt` for headers), non-empty files, a 50 MB per-file cap, and a 10-file limit. User inputs are clamped with `_safe_int` / `_safe_float` and verified against UI allowlists (`_validate_choice`, `plot_metadata`).
+- **API Key & Cost Protection**: Server-side `OPENAI_API_KEY` fallback requires explicit `ALLOW_SERVER_API_KEY=true`. Per-session AI report rate limits enforce a 15-second cooldown, max 10 reports per session, an in-flight lock, prompt-injection system guards, and sanitized error messages (`app.sanitize_errors = True`).
+- **Safe Error Reporting**: Plot handlers, upload warnings, ZIP export `ERROR_*.txt` notices, and LLM client exceptions display generic messages cleanly in the UI without exposing tracebacks or server file paths.
 
 ---
 
